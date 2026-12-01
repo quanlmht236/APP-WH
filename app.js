@@ -1045,6 +1045,7 @@ function renderWorkOrders() {
 
   const userRole = state.currentUser ? (state.currentUser.VaiTro || '').toUpperCase() : 'NHAN_VIEN';
   const canEditWO = Boolean(state.currentUser);
+  const canEditWOQty = userRole === 'ADMIN' || userRole === 'THU_KHO';
   const isAdmin = userRole === 'ADMIN';
 
   sorted.forEach(wo => {
@@ -1073,9 +1074,16 @@ function renderWorkOrders() {
               </div>
               <p class="text-xs font-bold text-slate-800 truncate mt-0.5" title="${it.TenSP}">${it.TenSP || it.MaSP}</p>
             </div>
-            <span class="text-[10px] font-bold px-2 py-0.5 rounded-full shrink-0 ${iDone ? 'bg-emerald-100 text-emerald-700' : (iIss > 0 ? 'bg-amber-100 text-amber-800' : 'bg-slate-200 text-slate-600')}">
-              ${iDone ? 'Đủ' : `Thiếu ${iRem}`}
-            </span>
+            <div class="flex items-center gap-1 shrink-0">
+              ${canEditWOQty ? `
+                <button onclick="editWOItemQuantity('${wo.MaWO}', '${it.MaSP}', ${iReq}, ${iIss})" title="Sửa số lượng định mức (Thủ kho / Admin)" class="p-1 rounded-lg bg-white hover:bg-amber-100 text-slate-500 hover:text-amber-700 border border-slate-200 transition">
+                  <i data-lucide="edit-3" class="w-3 h-3"></i>
+                </button>
+              ` : ''}
+              <span class="text-[10px] font-bold px-2 py-0.5 rounded-full ${iDone ? 'bg-emerald-100 text-emerald-700' : (iIss > 0 ? 'bg-amber-100 text-amber-800' : 'bg-slate-200 text-slate-600')}">
+                ${iDone ? 'Đủ' : `Thiếu ${iRem}`}
+              </span>
+            </div>
           </div>
           <div class="flex items-center justify-between text-[11px] font-semibold">
             <span class="text-slate-500">Định mức: <b class="text-slate-800">${iReq}</b></span>
@@ -1484,6 +1492,88 @@ function openAddWOItemModal(maWO) {
 function closeAddWOModal() {
   state.editingWOTarget = null;
   document.getElementById('modal-add-wo').classList.add('hidden');
+}
+
+async function editWOItemQuantity(maWO, maSP, currentReq, currentIss) {
+  const role = state.currentUser ? (state.currentUser.VaiTro || '').toUpperCase() : 'NHAN_VIEN';
+  if (role !== 'ADMIN' && role !== 'THU_KHO') {
+    Swal.fire('Hạn chế quyền', '⛔ Chỉ Thủ kho và Quản trị viên (ADMIN) mới có quyền sửa định mức WO!', 'info');
+    return;
+  }
+
+  const minAllowed = Math.max(1, Number(currentIss) || 0);
+  const { value: newQtyRaw, isConfirmed } = await Swal.fire({
+    title: `Sửa định mức [${maSP}]`,
+    html: `<p class="text-xs text-slate-600">Lệnh <b>${maWO}</b> • Đã phát: <b class="text-blue-600">${currentIss}</b><br>Định mức mới phải ≥ <b>${minAllowed}</b></p>`,
+    input: 'number',
+    inputValue: currentReq,
+    inputAttributes: {
+      min: minAllowed,
+      step: 1
+    },
+    showCancelButton: true,
+    confirmButtonColor: '#d97706',
+    cancelButtonColor: '#64748b',
+    confirmButtonText: 'Lưu định mức mới',
+    cancelButtonText: 'Hủy',
+    inputValidator: (value) => {
+      const num = Number(value);
+      if (!value || isNaN(num) || num <= 0) return 'Vui lòng nhập số lượng hợp lệ (> 0)!';
+      if (num < minAllowed) return `Không được nhỏ hơn số lượng đã phát (${currentIss})!`;
+      return null;
+    }
+  });
+
+  if (!isConfirmed) return;
+  const newQty = Number(newQtyRaw);
+  if (newQty === Number(currentReq)) return;
+
+  Swal.fire({
+    title: `Đang cập nhật ${maSP}...`,
+    allowOutsideClick: false,
+    didOpen: () => Swal.showLoading()
+  });
+
+  try {
+    if (state.gasUrl) {
+      const res = await fetchWithTimeout(state.gasUrl, {
+        method: 'POST',
+        headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+        body: JSON.stringify({
+          action: 'sua_so_luong_work_order',
+          userRole: role,
+          MaWO: maWO,
+          MaSP: maSP,
+          SoLuongYeuCau: newQty
+        })
+      });
+      const data = await res.json();
+      if (!data.success) {
+        Swal.fire('Lỗi', data.message || 'Không thể cập nhật định mức', 'error');
+        return;
+      }
+      await loadDataFromSheets();
+    } else {
+      const wo = state.workOrders.find(w => w.MaWO.toUpperCase() === String(maWO).toUpperCase());
+      if (wo && Array.isArray(wo.items)) {
+        const it = wo.items.find(i => i.MaSP.toUpperCase() === String(maSP).toUpperCase());
+        if (it) {
+          it.SoLuongYeuCau = newQty;
+          it.SoLuongConLai = Math.max(0, newQty - it.SoLuongDaPhat);
+          it.TrangThai = it.SoLuongConLai === 0 ? 'Đã đủ' : (it.SoLuongDaPhat > 0 ? 'Đang cấp phát' : 'Chưa cấp phát');
+        }
+        wo.SoLuongYeuCau = wo.items.reduce((s, i) => s + i.SoLuongYeuCau, 0);
+        wo.SoLuongDaPhat = wo.items.reduce((s, i) => s + i.SoLuongDaPhat, 0);
+        wo.SoLuongConLai = wo.items.reduce((s, i) => s + i.SoLuongConLai, 0);
+        wo.TrangThai = wo.SoLuongConLai === 0 ? 'Đã đủ' : (wo.SoLuongDaPhat > 0 ? 'Đang cấp phát' : 'Chưa cấp phát');
+        renderAllViews();
+      }
+    }
+
+    Swal.fire('Thành công!', `Đã cập nhật định mức [${maSP}] trong lệnh ${maWO} thành ${newQty}.`, 'success');
+  } catch (err) {
+    Swal.fire('Lỗi', err.message, 'error');
+  }
 }
 
 async function deleteWorkOrder(maWO) {
