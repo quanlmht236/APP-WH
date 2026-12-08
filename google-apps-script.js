@@ -226,7 +226,9 @@ function doGet(e) {
 // Xử lý POST
 function doPost(e) {
   var lock = LockService.getScriptLock();
-  lock.tryLock(15000);
+  if (!lock.tryLock(15000)) {
+    return responseJSON({ success: false, message: "Hệ thống đang xử lý giao dịch của người khác, vui lòng bấm lại sau vài giây!" });
+  }
   
   try {
     var raw = e.postData.contents;
@@ -505,6 +507,7 @@ function doPost(e) {
       
       var maGD = (loai === "NHAP" ? "NK-" : "XK-") + Utilities.formatDate(new Date(), Session.getScriptTimeZone(), "yyyyMMdd-HHmmss");
       sheetLS.appendRow([maGD, new Date(), loai === "NHAP" ? "Nhập kho" : "Xuất kho", maSP, tenSP, soLuong, maWO, nguoi, hinhAnh, ghiChu]);
+      SpreadsheetApp.flush(); // Đảm bảo ghi xong vào Sheet trước khi nhả khóa cho user kế tiếp
       
       return responseJSON({
         success: true,
@@ -636,6 +639,191 @@ function doPost(e) {
         sheetWO.appendRow([maWO, validRows[rIdx].maSP, validRows[rIdx].tenSP, validRows[rIdx].soLuong, 0, "Chưa cấp phát", nowDate, ghiChu]);
       }
       return responseJSON({ success: true, message: "Tạo Lệnh Work Order " + maWO + " (" + validRows.length + " vật tư) thành công!" });
+    }
+
+    // 7B. ACTION: THÊM VẬT TƯ VÀO WORK ORDER ĐÃ TẠO TRƯỚC ĐÓ
+    if (action === "them_item_work_order") {
+      var maWO = String(data.MaWO || "").trim().toUpperCase();
+      var items = Array.isArray(data.Items) && data.Items.length > 0
+        ? data.Items
+        : (data.MaSP ? [{ MaSP: data.MaSP, SoLuongYeuCau: data.SoLuongYeuCau }] : []);
+
+      if (!maWO || items.length === 0) {
+        return responseJSON({ success: false, message: "Vui lòng chọn Mã WO và ít nhất 1 vật tư cần thêm!" });
+      }
+
+      var woValues = sheetWO.getDataRange().getValues();
+      var woExists = false;
+      var existingSPs = {};
+      var existingNgayTao = new Date();
+      var existingGhiChu = "";
+
+      for (var w = 1; w < woValues.length; w++) {
+        if (String(woValues[w][0]).trim().toUpperCase() === maWO) {
+          if (!woExists) {
+            woExists = true;
+            if (woValues[w][6]) existingNgayTao = woValues[w][6];
+            existingGhiChu = String(woValues[w][7] || "");
+          }
+          var spInWO = String(woValues[w][1]).trim().toUpperCase();
+          if (spInWO) existingSPs[spInWO] = true;
+        }
+      }
+
+      if (!woExists) {
+        return responseJSON({ success: false, message: "Không tìm thấy Work Order có mã: " + maWO });
+      }
+
+      var spValues = sheetSP.getDataRange().getValues();
+      var spNameMap = {};
+      for (var s = 1; s < spValues.length; s++) {
+        var spCode = String(spValues[s][0]).trim().toUpperCase();
+        if (spCode) spNameMap[spCode] = String(spValues[s][1] || "");
+      }
+
+      var seenNew = {};
+      var validRows = [];
+      for (var idx = 0; idx < items.length; idx++) {
+        var itemMaSP = String(items[idx].MaSP || "").trim().toUpperCase();
+        var itemQty = Number(items[idx].SoLuongYeuCau);
+        if (!itemMaSP || isNaN(itemQty) || itemQty <= 0) {
+          return responseJSON({ success: false, message: "Vui lòng chọn đầy đủ vật tư và số lượng > 0 cho từng dòng!" });
+        }
+        if (existingSPs[itemMaSP]) {
+          return responseJSON({ success: false, message: "Vật tư [" + itemMaSP + "] đã tồn tại trong lệnh " + maWO + "!" });
+        }
+        if (seenNew[itemMaSP]) {
+          return responseJSON({ success: false, message: "Mã vật tư [" + itemMaSP + "] bị trùng lặp trong danh sách thêm mới!" });
+        }
+        seenNew[itemMaSP] = true;
+        validRows.push({
+          maSP: itemMaSP,
+          tenSP: spNameMap[itemMaSP] || itemMaSP,
+          soLuong: itemQty
+        });
+      }
+
+      for (var rIdx = 0; rIdx < validRows.length; rIdx++) {
+        sheetWO.appendRow([maWO, validRows[rIdx].maSP, validRows[rIdx].tenSP, validRows[rIdx].soLuong, 0, "Chưa cấp phát", existingNgayTao, existingGhiChu]);
+      }
+      return responseJSON({ success: true, message: "Đã thêm " + validRows.length + " vật tư vào lệnh " + maWO + "!" });
+    }
+
+    // 7C. ACTION: XÓA WORK ORDER (DÀNH CHO THỦ KHO & ADMIN)
+    if (action === "xoa_work_order") {
+      var userRole = String(data.userRole || "").toUpperCase();
+      if (userRole !== "ADMIN" && userRole !== "THU_KHO") {
+        return responseJSON({ success: false, message: "⛔ Chỉ Thủ kho hoặc Quản trị viên (ADMIN) mới có quyền xóa Work Order!" });
+      }
+
+      var maWO = String(data.MaWO || "").trim().toUpperCase();
+      if (!maWO) {
+        return responseJSON({ success: false, message: "Mã Work Order không hợp lệ!" });
+      }
+
+      var woValues = sheetWO.getDataRange().getValues();
+      var deletedCount = 0;
+      for (var w = woValues.length - 1; w >= 1; w--) {
+        if (String(woValues[w][0]).trim().toUpperCase() === maWO) {
+          sheetWO.deleteRow(w + 1);
+          deletedCount++;
+        }
+      }
+
+      if (deletedCount === 0) {
+        return responseJSON({ success: false, message: "Không tìm thấy Work Order có mã: " + maWO });
+      }
+
+      SpreadsheetApp.flush();
+      return responseJSON({ success: true, message: "Đã xóa vĩnh viễn Work Order [" + maWO + "] (" + deletedCount + " dòng vật tư)!" });
+    }
+
+    // 7E. ACTION: XÓA 1 VẬT TƯ BỊ TẠO NHẦM KHỎI WORK ORDER (DÀNH CHO THỦ KHO & ADMIN)
+    if (action === "xoa_item_work_order") {
+      var userRole = String(data.userRole || "").toUpperCase();
+      if (userRole !== "ADMIN" && userRole !== "THU_KHO") {
+        return responseJSON({ success: false, message: "⛔ Chỉ Thủ kho hoặc Quản trị viên (ADMIN) mới có quyền xóa vật tư khỏi Work Order!" });
+      }
+
+      var maWO = String(data.MaWO || "").trim().toUpperCase();
+      var maSP = String(data.MaSP || "").trim().toUpperCase();
+      if (!maWO || !maSP) {
+        return responseJSON({ success: false, message: "Mã Work Order hoặc Mã vật tư không hợp lệ!" });
+      }
+
+      var woValues = sheetWO.getDataRange().getValues();
+      var deletedItemCount = 0;
+      var remainingItemsInWO = 0;
+
+      for (var w = woValues.length - 1; w >= 1; w--) {
+        if (String(woValues[w][0]).trim().toUpperCase() === maWO) {
+          if (String(woValues[w][1]).trim().toUpperCase() === maSP) {
+            sheetWO.deleteRow(w + 1);
+            deletedItemCount++;
+          } else {
+            remainingItemsInWO++;
+          }
+        }
+      }
+
+      if (deletedItemCount === 0) {
+        return responseJSON({ success: false, message: "Không tìm thấy vật tư [" + maSP + "] trong lệnh " + maWO });
+      }
+
+      SpreadsheetApp.flush();
+      var msg = remainingItemsInWO > 0
+        ? "Đã xóa vật tư [" + maSP + "] khỏi lệnh " + maWO + "!"
+        : "Đã xóa vật tư cuối cùng [" + maSP + "] — lệnh " + maWO + " cũng đã được gỡ bỏ!";
+      return responseJSON({ success: true, message: msg });
+    }
+
+    // 7D. ACTION: CHỈNH SỬA SỐ LƯỢNG ĐỊNH MỨC VẬT TƯ TRONG WO (TỪ THỦ KHO TỚI ADMIN)
+    if (action === "sua_so_luong_work_order") {
+      var userRole = String(data.userRole || "").toUpperCase();
+      if (userRole !== "ADMIN" && userRole !== "THU_KHO") {
+        return responseJSON({ success: false, message: "⛔ Chỉ Quản trị viên (ADMIN) hoặc Thủ kho mới có quyền sửa số lượng định mức WO!" });
+      }
+
+      var maWO = String(data.MaWO || "").trim().toUpperCase();
+      var maSP = String(data.MaSP || "").trim().toUpperCase();
+      var soLuongMoi = Number(data.SoLuongYeuCau);
+
+      if (!maWO || !maSP || isNaN(soLuongMoi) || soLuongMoi <= 0) {
+        return responseJSON({ success: false, message: "Mã WO, Mã vật tư hoặc Số lượng định mức mới không hợp lệ!" });
+      }
+
+      var woValues = sheetWO.getDataRange().getValues();
+      var woRowIndex = -1;
+      var soLuongDaPhat = 0;
+
+      for (var w = 1; w < woValues.length; w++) {
+        if (String(woValues[w][0]).trim().toUpperCase() === maWO &&
+            String(woValues[w][1]).trim().toUpperCase() === maSP) {
+          woRowIndex = w + 1;
+          soLuongDaPhat = Number(woValues[w][4]) || 0;
+          break;
+        }
+      }
+
+      if (woRowIndex === -1) {
+        return responseJSON({ success: false, message: "Không tìm thấy vật tư [" + maSP + "] trong lệnh " + maWO });
+      }
+
+      if (soLuongMoi < soLuongDaPhat) {
+        return responseJSON({
+          success: false,
+          message: "Số lượng định mức mới (" + soLuongMoi + ") không được nhỏ hơn số lượng đã phát (" + soLuongDaPhat + ")!"
+        });
+      }
+
+      var trangThaiMoi = soLuongDaPhat >= soLuongMoi ? "Đã đủ" : (soLuongDaPhat > 0 ? "Đang cấp phát" : "Chưa cấp phát");
+      sheetWO.getRange(woRowIndex, 4).setValue(soLuongMoi);
+      sheetWO.getRange(woRowIndex, 6).setValue(trangThaiMoi);
+
+      return responseJSON({
+        success: true,
+        message: "Đã cập nhật định mức [" + maSP + "] trong lệnh " + maWO + " thành " + soLuongMoi + "!"
+      });
     }
     
     // 8. ACTION: THÊM THÙNG / PALLET / SPOOL MỚI

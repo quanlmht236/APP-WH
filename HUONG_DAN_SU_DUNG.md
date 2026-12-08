@@ -64,6 +64,11 @@ Giao diện đăng nhập đã được **ẩn hoàn toàn thông tin tài kho�
 > - Quản lý: `thukho` / `123456`
 > - Nhân viên: `nhanvien` / `123456`
 
+### 🔑 Tính năng Đổi mật khẩu:
+- **Tự đổi mật khẩu**: Bất kỳ ai (Admin, Quản lý, Nhân viên) khi đã đăng nhập đều có thể bấm vào **icon chìa khóa 🔑** ở góc avatar (máy tính) hoặc trên thanh tiêu đề (điện thoại) để tự đổi mật khẩu mới (nhập mật khẩu cũ ➔ mật khẩu mới ➔ xác nhận).
+- **Admin & Quản lý đặt lại mật khẩu cấp dưới**: Trong cửa sổ **Quản lý tài khoản**, bấm vào **icon chìa khóa 🔑** của nhân viên bất kỳ để đặt lại mật khẩu mới cho họ mà không cần biết mật khẩu cũ của họ.
+
+
 ---
 
 ## ☁️ 4. Cấu Hình Lưu Trữ Ảnh Miễn Phí (Cloudinary)
@@ -95,7 +100,12 @@ Tài khoản Cloudinary của bạn: **Cloud Name: `awimwhb3`** (đã được c
    - Ai có quyền truy cập: **Bất kỳ ai (Anyone)** *(Rất quan trọng để web và điện thoại kết nối được)*.
 5. Bấm **Triển khai (Deploy)**, cấp quyền truy cập tài khoản Google khi được hỏi.
 6. Copy dòng **URL ứng dụng web (Web App URL)** kết thúc bằng `/exec`.
-7. Mở app SmartKho ➔ Đăng nhập `admin` / `123456` ➔ Bấm **Cài đặt (⚙️)** ➔ Dán URL vào ô **Google Apps Script Web App URL** ➔ Bấm **Lưu & Kết nối**.
+7. **Đường link Web App chính thức đã được tích hợp sẵn**:
+   - `https://script.google.com/macros/s/AKfycbz3jQAR1DSAe64ksRYQnxW6WRziRtgAan-gCjwqLoCRrr5X6qdb1ikayEcCFr5QFUUj/exec`
+   - Đã được điền trực tiếp vào `DEFAULT_CONFIG.gasUrl` trong `app.js`.
+   - **Tất cả các máy tính và điện thoại mới mở trang web đều tự động kết nối sẵn vào Google Sheets mà không cần nhập thủ công!**
+8. **Cách lưu nhanh trên từng máy**:
+   - Ngay tại màn hình Đăng nhập của máy mới, bấm nút **"Cấu hình kết nối"** ở góc dưới ➔ Dán link Web App vào ➔ Bấm **Lưu & Kiểm tra kết nối**.
 
 ---
 

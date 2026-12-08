@@ -9,7 +9,12 @@
 // (Link Google Apps Script dán vào đây sẽ tự động chạy cho TẤT CẢ các máy và điện thoại mới)
 // ====================================================================
 const DEFAULT_CONFIG = {
-  // Đường link Web App Google Apps Script chính thức của hệ thống:
+  // 1. Cấu hình Supabase Realtime DB (Ưu tiên sử dụng nếu đã điền URL & Key):
+  // Dán Project URL và Anon Public Key vào đây rồi up lên GitHub để MỌI MÁY MỚI tự động nhận Live Realtime!
+  supabaseUrl: "",
+  supabaseAnonKey: "",
+
+  // 2. Đường link Web App Google Apps Script (Dùng dự phòng hoặc để chuyển dữ liệu sang Supabase):
   gasUrl: "https://script.google.com/macros/s/AKfycbz3jQAR1DSAe64ksRYQnxW6WRziRtgAan-gCjwqLoCRrr5X6qdb1ikayEcCFr5QFUUj/exec",
   cloudName: "awimwhb3",
   uploadPreset: "ml_default"
@@ -247,7 +252,16 @@ let state = {
   selectedCategory: 'ALL', // 'ALL', 'Thùng (Box)', 'Pallet', 'Spool quấn cáp'
   selectedWOFilter: 'ALL', // 'ALL', 'CHUA_PHAT', 'CHUA_DU', 'DA_DU'
   editingWOTarget: null, // null = tạo WO mới, string MaWO = thêm vật tư vào WO đã có
+  historyFilter: 'ALL', // 'ALL', 'XUAT', 'NHAP'
+  historyPage: 1,
+  historyPageSize: 20,
   transType: 'XUAT',
+  supabaseUrl: localStorage.getItem('smartkho_supabase_url') || DEFAULT_CONFIG.supabaseUrl || '',
+  supabaseAnonKey: localStorage.getItem('smartkho_supabase_key') || DEFAULT_CONFIG.supabaseAnonKey || '',
+  supabaseClient: null,
+  supabaseClientKeyCache: '',
+  realtimeChannel: null,
+  realtimeDebounceTimer: null,
   gasUrl: localStorage.getItem('smartkho_gas_url') || DEFAULT_CONFIG.gasUrl || '',
   cloudName: localStorage.getItem('smartkho_cloud_name') || DEFAULT_CONFIG.cloudName || 'awimwhb3',
   uploadPreset: localStorage.getItem('smartkho_upload_preset') || DEFAULT_CONFIG.uploadPreset || '',
@@ -255,9 +269,94 @@ let state = {
   scannerTarget: 'general'
 };
 
+// ==================== CỔNG KẾT NỐI CLOUD THỐNG NHẤT (SUPABASE REALTIME / GOOGLE SHEETS) ====================
+
+function isSupabaseConfigured() {
+  return Boolean(
+    state.supabaseUrl &&
+    state.supabaseAnonKey &&
+    state.supabaseUrl.startsWith('http') &&
+    typeof window.supabase !== 'undefined'
+  );
+}
+
+function isCloudConfigured() {
+  return isSupabaseConfigured() || Boolean(state.gasUrl);
+}
+
+function getSupabaseClient() {
+  if (!isSupabaseConfigured()) return null;
+  const cacheKey = `${state.supabaseUrl}::${state.supabaseAnonKey}`;
+  if (!state.supabaseClient || state.supabaseClientKeyCache !== cacheKey) {
+    state.supabaseClient = window.supabase.createClient(state.supabaseUrl, state.supabaseAnonKey, {
+      auth: { persistSession: false }
+    });
+    state.supabaseClientKeyCache = cacheKey;
+  }
+  return state.supabaseClient;
+}
+
+function setupSupabaseRealtime() {
+  if (!isSupabaseConfigured() || !state.currentUser) {
+    if (state.realtimeChannel && state.supabaseClient) {
+      state.supabaseClient.removeChannel(state.realtimeChannel);
+      state.realtimeChannel = null;
+    }
+    return;
+  }
+
+  const client = getSupabaseClient();
+  if (!client || state.realtimeChannel) return;
+
+  const triggerSilentSync = () => {
+    if (state.realtimeDebounceTimer) clearTimeout(state.realtimeDebounceTimer);
+    state.realtimeDebounceTimer = setTimeout(() => {
+      loadDataFromSheets({ silent: true });
+    }, 280);
+  };
+
+  state.realtimeChannel = client
+    .channel('smartkho-live-sync')
+    .on('postgres_changes', { event: '*', schema: 'public', table: 'san_pham' }, triggerSilentSync)
+    .on('postgres_changes', { event: '*', schema: 'public', table: 'work_order' }, triggerSilentSync)
+    .on('postgres_changes', { event: '*', schema: 'public', table: 'lich_su' }, triggerSilentSync)
+    .subscribe();
+}
+
+async function callCloudAPI(payload, timeoutMs = 12000) {
+  if (isSupabaseConfigured()) {
+    const client = getSupabaseClient();
+    const { data, error } = await client.rpc('smartkho_api', { payload });
+    if (error) {
+      throw new Error(error.message || 'Lỗi truy vấn Supabase! Hãy chắc chắn bạn đã chạy file supabase-setup.sql trong SQL Editor.');
+    }
+    return data;
+  }
+
+  if (state.gasUrl) {
+    if (payload.action === 'get_all') {
+      const roleParam = payload.role || payload.userRole || 'NHAN_VIEN';
+      const res = await fetchWithTimeout(`${state.gasUrl}?action=get_all&role=${encodeURIComponent(roleParam)}`, {}, timeoutMs);
+      return await res.json();
+    }
+    const res = await fetchWithTimeout(state.gasUrl, {
+      method: 'POST',
+      headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+      body: JSON.stringify(payload)
+    }, timeoutMs);
+    return await res.json();
+  }
+
+  throw new Error('Chưa cấu hình kết nối Cloud (Supabase hoặc Google Sheets)!');
+}
+
 document.addEventListener("DOMContentLoaded", () => {
   lucide.createIcons();
   
+  const sbUrlInput = document.getElementById('config-supabase-url');
+  const sbKeyInput = document.getElementById('config-supabase-key');
+  if (sbUrlInput) sbUrlInput.value = state.supabaseUrl;
+  if (sbKeyInput) sbKeyInput.value = state.supabaseAnonKey;
   document.getElementById('config-gas-url').value = state.gasUrl;
   document.getElementById('config-cloud-name').value = state.cloudName;
   document.getElementById('config-upload-preset').value = state.uploadPreset;
@@ -269,7 +368,7 @@ document.addEventListener("DOMContentLoaded", () => {
   } else {
     hideLoginModal();
     applyRolePermissions();
-    if (state.gasUrl) {
+    if (isCloudConfigured()) {
       loadDataFromSheets();
     } else {
       loadDemoData();
@@ -300,7 +399,7 @@ function quickLogin(roleKey) {
     hideLoginModal();
     applyRolePermissions();
     
-    if (state.gasUrl) {
+    if (isCloudConfigured()) {
       loadDataFromSheets();
     } else {
       loadDemoData();
@@ -327,12 +426,12 @@ async function handleLogin(e) {
     return;
   }
 
-  // Kiểm tra nếu người dùng vô tình dán link Thư viện (Library)
-  if (state.gasUrl && state.gasUrl.includes('/macros/library')) {
+  // Kiểm tra nếu người dùng vô tình dán link Thư viện (Library) khi chưa dùng Supabase
+  if (!isSupabaseConfigured() && state.gasUrl && state.gasUrl.includes('/macros/library')) {
     Swal.fire({
       icon: 'error',
       title: 'Sai đường link Google Apps Script',
-      html: `Đường link hiện tại là link <b>Thư viện (Library)</b>:<br><code class="text-xs text-rose-600 break-all">${state.gasUrl}</code><br><br>Link này không thể nhận dữ liệu từ web. Link đúng phải có đuôi <b>/exec</b>.<br>Vui lòng bấm <b>"Cấu hình kết nối"</b> bên dưới để cập nhật lại link Web App!`,
+      html: `Đường link hiện tại là link <b>Thư viện (Library)</b>:<br><code class="text-xs text-rose-600 break-all">${state.gasUrl}</code><br><br>Link này không thể nhận dữ liệu từ web. Link đúng phải có đuôi <b>/exec</b>.`,
       confirmButtonColor: '#3b82f6',
       confirmButtonText: 'Đã hiểu'
     });
@@ -341,23 +440,20 @@ async function handleLogin(e) {
 
   Swal.fire({
     title: 'Đang xác thực tài khoản...',
-    text: state.gasUrl ? 'Đang kết nối tới Google Sheets...' : 'Đang kiểm tra tài khoản...',
+    text: isSupabaseConfigured()
+      ? 'Đang kết nối Supabase Realtime...'
+      : (state.gasUrl ? 'Đang kết nối tới Google Sheets...' : 'Đang kiểm tra tài khoản...'),
     allowOutsideClick: false,
     didOpen: () => Swal.showLoading()
   });
 
   try {
-    if (state.gasUrl) {
-      const res = await fetchWithTimeout(state.gasUrl, {
-        method: 'POST',
-        headers: { 'Content-Type': 'text/plain;charset=utf-8' },
-        body: JSON.stringify({
-          action: 'login',
-          username: u,
-          password: p
-        })
+    if (isCloudConfigured()) {
+      const data = await callCloudAPI({
+        action: 'login',
+        username: u,
+        password: p
       }, 10000);
-      const data = await res.json();
       Swal.close();
 
       if (data.success && data.user) {
@@ -403,7 +499,7 @@ async function handleLogin(e) {
     Swal.fire({
       icon: 'error',
       title: 'Lỗi kết nối máy chủ',
-      html: `Không thể kết nối đến Google Sheets:<br><span class="text-rose-600 font-medium text-xs">${err.message}</span>`,
+      html: `Không thể kết nối đến máy chủ dữ liệu:<br><span class="text-rose-600 font-medium text-xs">${err.message}</span>`,
       confirmButtonColor: '#3b82f6',
       confirmButtonText: 'Đóng'
     });
@@ -422,6 +518,7 @@ function logout() {
     if (res.isConfirmed) {
       state.currentUser = null;
       localStorage.removeItem('smartkho_user');
+      setupSupabaseRealtime();
       document.getElementById('form-login').reset();
       showLoginModal();
     }
@@ -512,19 +609,32 @@ function applyRolePermissions() {
 // ==================== ĐỒNG BỘ VÀ HIỂN THỊ DỮ LIỆU ====================
 
 function updateConnectionStatus() {
-  const isConnected = !!state.gasUrl;
+  const usingSupabase = isSupabaseConfigured();
+  const isConnected = usingSupabase || !!state.gasUrl;
   const desktopBadge = document.getElementById('connection-badge-desktop');
   const mobileBadge = document.getElementById('connection-badge-mobile');
   const syncStatus = document.getElementById('sync-status-desktop');
   const loginDot = document.getElementById('login-gas-dot');
   const loginText = document.getElementById('login-gas-text');
 
-  if (isConnected) {
+  if (usingSupabase) {
+    if (desktopBadge) {
+      desktopBadge.className = 'w-2.5 h-2.5 rounded-full bg-emerald-400 animate-pulse';
+      desktopBadge.title = 'Đang chạy Supabase Realtime Live';
+    }
+    if (mobileBadge) mobileBadge.className = 'absolute top-1 right-1 w-2 h-2 rounded-full bg-emerald-500';
+    if (syncStatus) syncStatus.textContent = '⚡ Supabase Live';
+    if (loginDot) loginDot.className = 'w-2 h-2 rounded-full bg-emerald-500 animate-pulse';
+    if (loginText) {
+      loginText.className = 'text-emerald-700 font-bold';
+      loginText.textContent = '⚡ Đã kết nối Supabase Realtime';
+    }
+  } else if (isConnected) {
     if (desktopBadge) {
       desktopBadge.className = 'w-2.5 h-2.5 rounded-full bg-emerald-500 animate-pulse';
       desktopBadge.title = 'Đã kết nối Google Sheet Cloud';
     }
-    if (mobileBadge) mobileBadge.className = 'absolute top-1.5 right-1.5 w-2 h-2 rounded-full bg-emerald-500';
+    if (mobileBadge) mobileBadge.className = 'absolute top-1 right-1 w-2 h-2 rounded-full bg-emerald-500';
     if (syncStatus) syncStatus.textContent = 'Google Sheet Cloud';
     if (loginDot) loginDot.className = 'w-2 h-2 rounded-full bg-emerald-500 animate-pulse';
     if (loginText) {
@@ -536,12 +646,12 @@ function updateConnectionStatus() {
       desktopBadge.className = 'w-2.5 h-2.5 rounded-full bg-amber-400';
       desktopBadge.title = 'Đang dùng dữ liệu Demo';
     }
-    if (mobileBadge) mobileBadge.className = 'absolute top-1.5 right-1.5 w-2 h-2 rounded-full bg-amber-400';
+    if (mobileBadge) mobileBadge.className = 'absolute top-1 right-1 w-2 h-2 rounded-full bg-amber-400';
     if (syncStatus) syncStatus.textContent = 'Dữ liệu Demo';
     if (loginDot) loginDot.className = 'w-2 h-2 rounded-full bg-amber-400';
     if (loginText) {
       loginText.className = 'text-amber-700 font-semibold';
-      loginText.textContent = 'Chưa kết nối Google Sheet';
+      loginText.textContent = 'Chưa kết nối Cloud DB';
     }
   }
 }
@@ -676,50 +786,70 @@ function loadDemoData() {
   renderAllViews();
 }
 
-async function loadDataFromSheets() {
-  if (!state.gasUrl) {
-    Swal.fire({
-      icon: 'info',
-      title: 'Chưa cấu hình Google Sheet',
-      text: 'Vui lòng dán Web App URL của Google Apps Script vào phần Cài đặt!',
-      confirmButtonText: 'Mở Cài đặt'
-    }).then(() => openSettingsModal());
+async function loadDataFromSheets(options = {}) {
+  const silent = Boolean(options && options.silent);
+
+  if (!isCloudConfigured()) {
+    if (!silent) {
+      Swal.fire({
+        icon: 'info',
+        title: 'Chưa cấu hình Cloud Database',
+        text: 'Vui lòng nhập Supabase URL & Key (hoặc Google Sheet URL) trong phần Cài đặt!',
+        confirmButtonText: 'Mở Cài đặt'
+      }).then(() => openSettingsModal());
+    }
     return;
   }
 
-  Swal.fire({
-    title: 'Đang tải dữ liệu từ Google Sheet...',
-    allowOutsideClick: false,
-    didOpen: () => Swal.showLoading()
-  });
+  if (!silent) {
+    Swal.fire({
+      title: isSupabaseConfigured() ? 'Đang đồng bộ Supabase...' : 'Đang tải dữ liệu từ Google Sheet...',
+      allowOutsideClick: false,
+      didOpen: () => Swal.showLoading()
+    });
+  }
 
   try {
     const roleParam = state.currentUser ? state.currentUser.VaiTro : 'NHAN_VIEN';
-    const res = await fetchWithTimeout(`${state.gasUrl}?action=get_all&role=${encodeURIComponent(roleParam)}`, {}, 15000);
-    const data = await res.json();
+    const data = await callCloudAPI({ action: 'get_all', role: roleParam }, 15000);
 
-    Swal.close();
+    if (!silent) Swal.close();
 
-    if (data.success) {
+    if (data && data.success) {
       state.sanPham = data.sanPham || [];
       state.workOrders = normalizeWorkOrders(data.workOrders || []);
       state.lichSu = data.lichSu || [];
       state.users = data.users || [];
       renderAllViews();
-      
-      const Toast = Swal.mixin({
-        toast: true,
-        position: 'top-end',
-        showConfirmButton: false,
-        timer: 2000
-      });
-      Toast.fire({ icon: 'success', title: 'Đã đồng bộ Google Sheet' });
-    } else {
-      Swal.fire('Lỗi đồng bộ', data.error || data.message || 'Không thể lấy dữ liệu', 'error');
+
+      // Nếu đang đứng ở màn hình Xuất kho và có chọn WO thì cập nhật thẻ định mức Live luôn
+      const woSelectEl = document.getElementById('trans-wo-select');
+      if (state.transType === 'XUAT' && woSelectEl && woSelectEl.value) {
+        updateSelectedWOItemConstraints();
+      }
+
+      setupSupabaseRealtime();
+
+      if (!silent) {
+        const Toast = Swal.mixin({
+          toast: true,
+          position: 'top-end',
+          showConfirmButton: false,
+          timer: 1800
+        });
+        Toast.fire({
+          icon: 'success',
+          title: isSupabaseConfigured() ? '⚡ Đã đồng bộ Supabase Live' : 'Đã đồng bộ Google Sheet'
+        });
+      }
+    } else if (!silent) {
+      Swal.fire('Lỗi đồng bộ', (data && (data.error || data.message)) || 'Không thể lấy dữ liệu', 'error');
     }
   } catch (err) {
-    Swal.close();
-    Swal.fire('Lỗi kết nối', 'Không thể kết nối đến Web App URL. Hãy kiểm tra quyền "Bất kỳ ai" (Anyone) khi Deploy!', 'error');
+    if (!silent) {
+      Swal.close();
+      Swal.fire('Lỗi kết nối', err.message || 'Không thể kết nối tới cơ sở dữ liệu Cloud!', 'error');
+    }
   }
 }
 
@@ -1045,8 +1175,7 @@ function renderWorkOrders() {
 
   const userRole = state.currentUser ? (state.currentUser.VaiTro || '').toUpperCase() : 'NHAN_VIEN';
   const canEditWO = Boolean(state.currentUser);
-  const canEditWOQty = userRole === 'ADMIN' || userRole === 'THU_KHO';
-  const isAdmin = userRole === 'ADMIN';
+  const canManageWO = userRole === 'ADMIN' || userRole === 'THU_KHO';
 
   sorted.forEach(wo => {
     const items = Array.isArray(wo.items) ? wo.items : [];
@@ -1075,9 +1204,12 @@ function renderWorkOrders() {
               <p class="text-xs font-bold text-slate-800 truncate mt-0.5" title="${it.TenSP}">${it.TenSP || it.MaSP}</p>
             </div>
             <div class="flex items-center gap-1 shrink-0">
-              ${canEditWOQty ? `
+              ${canManageWO ? `
                 <button onclick="editWOItemQuantity('${wo.MaWO}', '${it.MaSP}', ${iReq}, ${iIss})" title="Sửa số lượng định mức (Thủ kho / Admin)" class="p-1 rounded-lg bg-white hover:bg-amber-100 text-slate-500 hover:text-amber-700 border border-slate-200 transition">
                   <i data-lucide="edit-3" class="w-3 h-3"></i>
+                </button>
+                <button onclick="deleteWOItem('${wo.MaWO}', '${it.MaSP}', ${iIss}, ${items.length})" title="Xóa vật tư này khỏi WO (Thủ kho / Admin)" class="p-1 rounded-lg bg-white hover:bg-rose-100 text-slate-400 hover:text-rose-600 border border-slate-200 transition">
+                  <i data-lucide="x" class="w-3 h-3"></i>
                 </button>
               ` : ''}
               <span class="text-[10px] font-bold px-2 py-0.5 rounded-full ${iDone ? 'bg-emerald-100 text-emerald-700' : (iIss > 0 ? 'bg-amber-100 text-amber-800' : 'bg-slate-200 text-slate-600')}">
@@ -1121,8 +1253,8 @@ function renderWorkOrders() {
       <div class="pt-3 border-t border-slate-100 flex items-center justify-between gap-2">
         <span class="text-[11px] text-slate-400 font-mono">${wo.NgayTao ? wo.NgayTao.split(' ')[0] : ''}</span>
         <div class="flex items-center gap-1.5">
-          ${isAdmin ? `
-            <button onclick="deleteWorkOrder('${wo.MaWO}')" title="Xóa Work Order (Chỉ Admin)" class="p-1.5 rounded-xl bg-rose-50 hover:bg-rose-100 text-rose-600 transition flex items-center justify-center">
+          ${canManageWO ? `
+            <button onclick="deleteWorkOrder('${wo.MaWO}')" title="Xóa toàn bộ Work Order (Thủ kho / Admin)" class="p-1.5 rounded-xl bg-rose-50 hover:bg-rose-100 text-rose-600 transition flex items-center justify-center">
               <i data-lucide="trash-2" class="w-3.5 h-3.5"></i>
             </button>
           ` : ''}
@@ -1535,24 +1667,19 @@ async function editWOItemQuantity(maWO, maSP, currentReq, currentIss) {
   });
 
   try {
-    if (state.gasUrl) {
-      const res = await fetchWithTimeout(state.gasUrl, {
-        method: 'POST',
-        headers: { 'Content-Type': 'text/plain;charset=utf-8' },
-        body: JSON.stringify({
-          action: 'sua_so_luong_work_order',
-          userRole: role,
-          MaWO: maWO,
-          MaSP: maSP,
-          SoLuongYeuCau: newQty
-        })
+    if (isCloudConfigured()) {
+      const data = await callCloudAPI({
+        action: 'sua_so_luong_work_order',
+        userRole: role,
+        MaWO: maWO,
+        MaSP: maSP,
+        SoLuongYeuCau: newQty
       });
-      const data = await res.json();
       if (!data.success) {
         Swal.fire('Lỗi', data.message || 'Không thể cập nhật định mức', 'error');
         return;
       }
-      await loadDataFromSheets();
+      await loadDataFromSheets({ silent: isSupabaseConfigured() });
     } else {
       const wo = state.workOrders.find(w => w.MaWO.toUpperCase() === String(maWO).toUpperCase());
       if (wo && Array.isArray(wo.items)) {
@@ -1576,10 +1703,80 @@ async function editWOItemQuantity(maWO, maSP, currentReq, currentIss) {
   }
 }
 
+async function deleteWOItem(maWO, maSP, currentIss, totalItemsInWO) {
+  const role = state.currentUser ? (state.currentUser.VaiTro || '').toUpperCase() : '';
+  if (role !== 'ADMIN' && role !== 'THU_KHO') {
+    Swal.fire('Hạn chế quyền', '⛔ Chỉ Thủ kho và Quản trị viên (ADMIN) mới có quyền xóa vật tư khỏi Work Order!', 'error');
+    return;
+  }
+
+  let warningNotes = `Xóa mã <b>${maSP}</b> khỏi lệnh <b>${maWO}</b>?`;
+  if (Number(currentIss) > 0) {
+    warningNotes += `<br><span class="text-rose-600 font-semibold text-xs">⚠️ Lưu ý: Vật tư này đã từng ghi nhận phát ${currentIss} đơn vị trong WO!</span>`;
+  }
+  if (Number(totalItemsInWO) <= 1) {
+    warningNotes += `<br><span class="text-amber-700 font-semibold text-xs">Đây là vật tư duy nhất trong lệnh, xóa xong sẽ gỡ luôn lệnh ${maWO}.</span>`;
+  }
+
+  const confirm = await Swal.fire({
+    title: 'Xóa vật tư tạo nhầm?',
+    html: `<p class="text-sm text-slate-600">${warningNotes}</p>`,
+    icon: 'warning',
+    showCancelButton: true,
+    confirmButtonColor: '#dc2626',
+    cancelButtonColor: '#64748b',
+    confirmButtonText: 'Xóa vật tư này',
+    cancelButtonText: 'Hủy'
+  });
+
+  if (!confirm.isConfirmed) return;
+
+  Swal.fire({
+    title: `Đang xóa ${maSP} khỏi ${maWO}...`,
+    allowOutsideClick: false,
+    didOpen: () => Swal.showLoading()
+  });
+
+  try {
+    if (isCloudConfigured()) {
+      const data = await callCloudAPI({
+        action: 'xoa_item_work_order',
+        userRole: role,
+        MaWO: maWO,
+        MaSP: maSP
+      });
+      if (!data.success) {
+        Swal.fire('Lỗi', data.message || 'Không thể xóa vật tư khỏi WO', 'error');
+        return;
+      }
+      await loadDataFromSheets({ silent: isSupabaseConfigured() });
+      Swal.fire('Đã xóa!', data.message || `Đã xóa [${maSP}] khỏi lệnh ${maWO}.`, 'success');
+    } else {
+      const woIdx = state.workOrders.findIndex(w => w.MaWO.toUpperCase() === String(maWO).toUpperCase());
+      if (woIdx !== -1) {
+        const wo = state.workOrders[woIdx];
+        wo.items = (wo.items || []).filter(i => i.MaSP.toUpperCase() !== String(maSP).toUpperCase());
+        if (wo.items.length === 0) {
+          state.workOrders.splice(woIdx, 1);
+        } else {
+          wo.SoLuongYeuCau = wo.items.reduce((s, i) => s + i.SoLuongYeuCau, 0);
+          wo.SoLuongDaPhat = wo.items.reduce((s, i) => s + i.SoLuongDaPhat, 0);
+          wo.SoLuongConLai = wo.items.reduce((s, i) => s + i.SoLuongConLai, 0);
+          wo.TrangThai = wo.SoLuongConLai === 0 ? 'Đã đủ' : (wo.SoLuongDaPhat > 0 ? 'Đang cấp phát' : 'Chưa cấp phát');
+        }
+        renderAllViews();
+      }
+      Swal.fire('Đã xóa!', `Đã xóa vật tư [${maSP}] khỏi lệnh ${maWO}.`, 'success');
+    }
+  } catch (err) {
+    Swal.fire('Lỗi', err.message, 'error');
+  }
+}
+
 async function deleteWorkOrder(maWO) {
   const role = state.currentUser ? (state.currentUser.VaiTro || '').toUpperCase() : '';
-  if (role !== 'ADMIN') {
-    Swal.fire('Hạn chế quyền', '⛔ Chỉ tài khoản Quản trị viên (ADMIN) mới có quyền xóa Work Order!', 'error');
+  if (role !== 'ADMIN' && role !== 'THU_KHO') {
+    Swal.fire('Hạn chế quyền', '⛔ Chỉ Thủ kho và Quản trị viên (ADMIN) mới có quyền xóa Work Order!', 'error');
     return;
   }
 
@@ -1603,22 +1800,17 @@ async function deleteWorkOrder(maWO) {
   });
 
   try {
-    if (state.gasUrl) {
-      const res = await fetchWithTimeout(state.gasUrl, {
-        method: 'POST',
-        headers: { 'Content-Type': 'text/plain;charset=utf-8' },
-        body: JSON.stringify({
-          action: 'xoa_work_order',
-          userRole: 'ADMIN',
-          MaWO: maWO
-        })
+    if (isCloudConfigured()) {
+      const data = await callCloudAPI({
+        action: 'xoa_work_order',
+        userRole: role,
+        MaWO: maWO
       });
-      const data = await res.json();
       if (!data.success) {
         Swal.fire('Lỗi', data.message || 'Không thể xóa Work Order', 'error');
         return;
       }
-      await loadDataFromSheets();
+      await loadDataFromSheets({ silent: isSupabaseConfigured() });
     } else {
       state.workOrders = state.workOrders.filter(w => w.MaWO.toUpperCase() !== String(maWO).toUpperCase());
       renderAllViews();
@@ -1667,23 +1859,18 @@ async function submitNewWorkOrder(e) {
   });
 
   try {
-    if (state.gasUrl) {
+    if (isCloudConfigured()) {
       const userRole = state.currentUser ? (state.currentUser.VaiTro || '').toUpperCase() : '';
-      const res = await fetchWithTimeout(state.gasUrl, {
-        method: 'POST',
-        headers: { 'Content-Type': 'text/plain;charset=utf-8' },
-        body: JSON.stringify(
-          isAddingToExisting
-            ? { action: 'them_item_work_order', userRole, MaWO: maWO, Items: items }
-            : { action: 'them_work_order', userRole, MaWO: maWO, Items: items, GhiChu: note }
-        )
-      });
-      const data = await res.json();
+      const data = await callCloudAPI(
+        isAddingToExisting
+          ? { action: 'them_item_work_order', userRole, MaWO: maWO, Items: items }
+          : { action: 'them_work_order', userRole, MaWO: maWO, Items: items, GhiChu: note }
+      );
       if (!data.success) {
         Swal.fire('Lỗi', data.message || 'Không thể lưu WO', 'error');
         return;
       }
-      await loadDataFromSheets();
+      await loadDataFromSheets({ silent: isSupabaseConfigured() });
     } else {
       if (isAddingToExisting) {
         const existingWO = state.workOrders.find(w => w.MaWO.toUpperCase() === maWO);
@@ -1886,7 +2073,7 @@ async function submitTransaction(e) {
       imageUrl = await uploadImageToCloudinary(fileInput.files[0]);
     }
 
-    if (state.gasUrl) {
+    if (isCloudConfigured()) {
       const payload = {
         action: 'giao_dich',
         MaSP: maSP,
@@ -1898,19 +2085,16 @@ async function submitTransaction(e) {
         GhiChu: ghiChu
       };
 
-      const res = await fetchWithTimeout(state.gasUrl, {
-        method: 'POST',
-        headers: { 'Content-Type': 'text/plain;charset=utf-8' },
-        body: JSON.stringify(payload)
-      });
-      const data = await res.json();
+      const data = await callCloudAPI(payload);
 
       if (!data.success) {
-        Swal.fire('Thất bại', data.message || 'Không thể cập nhật Google Sheet', 'error');
+        await loadDataFromSheets({ silent: isSupabaseConfigured() });
+        onSelectWorkOrder();
+        Swal.fire('Thất bại', data.message || 'Không thể cập nhật dữ liệu kho', 'error');
         return;
       }
 
-      await loadDataFromSheets();
+      await loadDataFromSheets({ silent: isSupabaseConfigured() });
     } else {
       if (state.transType === 'NHAP') {
         sp.SoLuongTon += soLuong;
@@ -1969,45 +2153,203 @@ async function submitTransaction(e) {
   }
 }
 
-// 6. LỊCH SỬ GIAO DỊCH
+// 6. LỊCH SỬ GIAO DỊCH (TÌM KIẾM, LỌC NHẬP/XUẤT & PHÂN TRANG GIẢM LAG)
+function setHistoryFilter(filter) {
+  state.historyFilter = filter;
+  state.historyPage = 1;
+
+  document.querySelectorAll('.history-filter-pill').forEach(btn => {
+    btn.className = 'history-filter-pill px-3 py-2 rounded-xl text-xs font-semibold transition bg-slate-100 text-slate-700 hover:bg-slate-200 whitespace-nowrap';
+  });
+
+  const activeBtn = document.getElementById(`history-filter-${filter}`);
+  if (activeBtn) {
+    const activeColor = filter === 'NHAP' ? 'bg-emerald-600' : (filter === 'XUAT' ? 'bg-rose-600' : 'bg-blue-600');
+    activeBtn.className = `history-filter-pill px-3 py-2 rounded-xl text-xs font-bold transition ${activeColor} text-white shadow-sm whitespace-nowrap`;
+  }
+
+  renderHistory();
+}
+
+function onHistorySearchOrFilterChange() {
+  const input = document.getElementById('history-search-input');
+  const clearBtn = document.getElementById('history-search-clear');
+  if (clearBtn && input) {
+    clearBtn.classList.toggle('hidden', !input.value.trim());
+  }
+  state.historyPage = 1;
+  renderHistory();
+}
+
+function clearHistorySearch() {
+  const input = document.getElementById('history-search-input');
+  const clearBtn = document.getElementById('history-search-clear');
+  if (input) input.value = '';
+  if (clearBtn) clearBtn.classList.add('hidden');
+  state.historyPage = 1;
+  renderHistory();
+}
+
+function onHistoryPageSizeChange() {
+  const sel = document.getElementById('history-page-size');
+  state.historyPageSize = Number(sel ? sel.value : 20) || 20;
+  state.historyPage = 1;
+  renderHistory();
+}
+
+function goToHistoryPage(page) {
+  state.historyPage = page;
+  renderHistory();
+}
+
 function renderHistory() {
   const tbody = document.getElementById('history-table-body');
+  const pageInfoEl = document.getElementById('history-page-info');
+  const pageControlsEl = document.getElementById('history-page-controls');
+  if (!tbody) return;
   tbody.innerHTML = '';
 
-  if (state.lichSu.length === 0) {
-    tbody.innerHTML = '<tr><td colspan="8" class="text-center py-8 text-xs text-slate-400">Chưa có giao dịch nào</td></tr>';
+  const searchInput = document.getElementById('history-search-input');
+  const query = searchInput ? searchInput.value.toLowerCase().trim() : '';
+
+  // Bước 1: Lọc theo từ khóa tìm kiếm trước để cập nhật số đếm trên 3 nút lọc
+  const matchedBySearch = state.lichSu.filter(row => {
+    if (!query) return true;
+    return (
+      (row.MaGiaoDich || '').toLowerCase().includes(query) ||
+      (row.NgayGio || '').toLowerCase().includes(query) ||
+      (row.MaWO || '').toLowerCase().includes(query) ||
+      (row.MaSP || '').toLowerCase().includes(query) ||
+      (row.TenSP || '').toLowerCase().includes(query) ||
+      (row.NguoiThucHien || '').toLowerCase().includes(query) ||
+      (row.GhiChu || '').toLowerCase().includes(query)
+    );
+  });
+
+  let countNhap = 0;
+  let countXuat = 0;
+  matchedBySearch.forEach(row => {
+    if ((row.LoaiGiaoDich || '').includes('Nhập')) countNhap++;
+    else countXuat++;
+  });
+
+  const countAllEl = document.getElementById('history-count-ALL');
+  const countXuatEl = document.getElementById('history-count-XUAT');
+  const countNhapEl = document.getElementById('history-count-NHAP');
+  if (countAllEl) countAllEl.textContent = matchedBySearch.length;
+  if (countXuatEl) countXuatEl.textContent = countXuat;
+  if (countNhapEl) countNhapEl.textContent = countNhap;
+
+  // Bước 2: Lọc theo loại giao dịch (ALL / XUAT / NHAP)
+  const filterType = state.historyFilter || 'ALL';
+  const filtered = matchedBySearch.filter(row => {
+    if (filterType === 'ALL') return true;
+    const isNhap = (row.LoaiGiaoDich || '').includes('Nhập');
+    return filterType === 'NHAP' ? isNhap : !isNhap;
+  });
+
+  const totalItems = filtered.length;
+  if (totalItems === 0) {
+    tbody.innerHTML = `<tr><td colspan="8" class="text-center py-10 text-xs text-slate-400">${state.lichSu.length === 0 ? 'Chưa có giao dịch nào' : 'Không tìm thấy giao dịch phù hợp'}</td></tr>`;
+    if (pageInfoEl) pageInfoEl.textContent = 'Hiển thị 0 giao dịch';
+    if (pageControlsEl) pageControlsEl.innerHTML = '';
     return;
   }
 
-  state.lichSu.forEach(row => {
+  // Bước 3: Tính toán phân trang
+  const pageSize = Number(state.historyPageSize) || 20;
+  const totalPages = Math.max(1, Math.ceil(totalItems / pageSize));
+  if (state.historyPage > totalPages) state.historyPage = totalPages;
+  if (state.historyPage < 1) state.historyPage = 1;
+
+  const currentPage = state.historyPage;
+  const startIdx = (currentPage - 1) * pageSize;
+  const endIdx = Math.min(startIdx + pageSize, totalItems);
+  const pageItems = filtered.slice(startIdx, endIdx);
+
+  // Chỉ render đúng số dòng của trang hiện tại bằng DocumentFragment để không gây lag DOM
+  const fragment = document.createDocumentFragment();
+  pageItems.forEach(row => {
     const isNhap = (row.LoaiGiaoDich || '').includes('Nhập');
     const tr = document.createElement('tr');
     tr.className = "hover:bg-slate-50/70 transition";
     tr.innerHTML = `
-      <td class="px-4 py-3 text-xs text-slate-500 whitespace-nowrap">${row.NgayGio}</td>
+      <td class="px-4 py-3 text-xs text-slate-500 whitespace-nowrap">${row.NgayGio || ''}</td>
       <td class="px-4 py-3 whitespace-nowrap">
         <span class="px-2 py-0.5 rounded-full text-[11px] font-bold ${isNhap ? 'bg-emerald-100 text-emerald-800' : 'bg-rose-100 text-rose-800'}">
-          ${row.LoaiGiaoDich}
+          ${row.LoaiGiaoDich || ''}
         </span>
       </td>
       <td class="px-4 py-3 whitespace-nowrap">
-        ${row.MaWO ? `<span class="px-2 py-0.5 rounded bg-amber-100 text-amber-900 font-mono text-[11px] font-bold">${row.MaWO}</span>` : '<span class="text-slate-400 text-xs">Xuất lẻ</span>'}
+        ${row.MaWO ? `<span class="px-2 py-0.5 rounded bg-amber-100 text-amber-900 font-mono text-[11px] font-bold">${row.MaWO}</span>` : `<span class="text-slate-400 text-xs">${isNhap ? '-' : 'Xuất lẻ'}</span>`}
       </td>
       <td class="px-4 py-3">
         <p class="font-bold text-slate-800 text-xs">${row.TenSP || ''}</p>
-        <p class="text-[11px] font-mono text-slate-400">${row.MaSP}</p>
+        <p class="text-[11px] font-mono text-slate-400">${row.MaSP || ''}</p>
       </td>
-      <td class="px-4 py-3 text-right font-extrabold text-sm ${isNhap ? 'text-emerald-600' : 'text-rose-600'}">
-        ${isNhap ? '+' : '-'}${Number(row.SoLuong).toLocaleString('vi-VN')}
+      <td class="px-4 py-3 text-right font-extrabold text-sm whitespace-nowrap ${isNhap ? 'text-emerald-600' : 'text-rose-600'}">
+        ${isNhap ? '+' : '-'}${Number(row.SoLuong || 0).toLocaleString('vi-VN')}
       </td>
       <td class="px-4 py-3 text-xs text-slate-600 whitespace-nowrap font-medium">${row.NguoiThucHien || 'N/A'}</td>
       <td class="px-4 py-3 text-center">
-        ${row.HinhAnh ? `<a href="${row.HinhAnh}" target="_blank" class="inline-block"><img src="${row.HinhAnh}" class="w-8 h-8 rounded-lg object-cover border border-slate-200 shadow-sm mx-auto"></a>` : '<span class="text-slate-300 text-xs">-</span>'}
+        ${row.HinhAnh ? `<a href="${row.HinhAnh}" target="_blank" class="inline-block"><img src="${row.HinhAnh}" loading="lazy" class="w-8 h-8 rounded-lg object-cover border border-slate-200 shadow-sm mx-auto"></a>` : '<span class="text-slate-300 text-xs">-</span>'}
       </td>
-      <td class="px-4 py-3 text-xs text-slate-500 max-w-xs truncate">${row.GhiChu || ''}</td>
+      <td class="px-4 py-3 text-xs text-slate-500 max-w-xs truncate" title="${row.GhiChu || ''}">${row.GhiChu || ''}</td>
     `;
-    tbody.appendChild(tr);
+    fragment.appendChild(tr);
   });
+  tbody.appendChild(fragment);
+
+  // Bước 4: Cập nhật thông tin & nút chuyển trang
+  if (pageInfoEl) {
+    pageInfoEl.textContent = `Hiển thị ${startIdx + 1}–${endIdx} trong tổng ${totalItems.toLocaleString('vi-VN')} giao dịch (Trang ${currentPage}/${totalPages})`;
+  }
+
+  if (pageControlsEl) {
+    if (totalPages <= 1) {
+      pageControlsEl.innerHTML = '';
+      return;
+    }
+
+    const pagesToShow = [];
+    for (let p = 1; p <= totalPages; p++) {
+      if (p === 1 || p === totalPages || (p >= currentPage - 1 && p <= currentPage + 1)) {
+        pagesToShow.push(p);
+      } else if (pagesToShow[pagesToShow.length - 1] !== '...') {
+        pagesToShow.push('...');
+      }
+    }
+
+    const prevDisabled = currentPage <= 1;
+    const nextDisabled = currentPage >= totalPages;
+
+    let controlsHtml = `
+      <button type="button" ${prevDisabled ? 'disabled' : `onclick="goToHistoryPage(${currentPage - 1})"`} class="px-2.5 py-1.5 rounded-lg text-xs font-bold border transition ${prevDisabled ? 'bg-slate-100 text-slate-300 border-slate-200 cursor-not-allowed' : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-100'}">
+        ‹ Trước
+      </button>
+    `;
+
+    pagesToShow.forEach(item => {
+      if (item === '...') {
+        controlsHtml += `<span class="px-1.5 text-xs text-slate-400 font-bold">…</span>`;
+      } else {
+        const isActive = item === currentPage;
+        controlsHtml += `
+          <button type="button" onclick="goToHistoryPage(${item})" class="min-w-[30px] px-2 py-1.5 rounded-lg text-xs font-bold border transition ${isActive ? 'bg-blue-600 text-white border-blue-600 shadow-sm' : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-100'}">
+            ${item}
+          </button>
+        `;
+      }
+    });
+
+    controlsHtml += `
+      <button type="button" ${nextDisabled ? 'disabled' : `onclick="goToHistoryPage(${currentPage + 1})"`} class="px-2.5 py-1.5 rounded-lg text-xs font-bold border transition ${nextDisabled ? 'bg-slate-100 text-slate-300 border-slate-200 cursor-not-allowed' : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-100'}">
+        Sau ›
+      </button>
+    `;
+
+    pageControlsEl.innerHTML = controlsHtml;
+  }
 }
 
 // 7. THÊM MÃ MỚI (CHỌN 1 TRONG 3 NHÓM)
@@ -2096,7 +2438,7 @@ async function submitEditProduct(e) {
       finalImageUrl = urlInput;
     }
 
-    if (state.gasUrl) {
+    if (isCloudConfigured()) {
       const payload = {
         action: 'sua_san_pham',
         userRole: role,
@@ -2109,19 +2451,14 @@ async function submitEditProduct(e) {
         GhiChu: ghiChu
       };
 
-      const res = await fetchWithTimeout(state.gasUrl, {
-        method: 'POST',
-        headers: { 'Content-Type': 'text/plain;charset=utf-8' },
-        body: JSON.stringify(payload)
-      });
-      const data = await res.json();
+      const data = await callCloudAPI(payload);
 
       if (!data.success) {
-        Swal.fire('Lỗi', data.message || 'Không thể cập nhật Google Sheet', 'error');
+        Swal.fire('Lỗi', data.message || 'Không thể cập nhật vật tư', 'error');
         return;
       }
 
-      await loadDataFromSheets();
+      await loadDataFromSheets({ silent: isSupabaseConfigured() });
     } else {
       // Demo mode
       const item = state.sanPham.find(i => i.MaSP.toUpperCase() === maSP.toUpperCase());
@@ -2184,24 +2521,19 @@ function deleteProduct(maSP, tenSP = '') {
       });
 
       try {
-        if (state.gasUrl) {
-          const res = await fetchWithTimeout(state.gasUrl, {
-            method: 'POST',
-            headers: { 'Content-Type': 'text/plain;charset=utf-8' },
-            body: JSON.stringify({
-              action: 'xoa_san_pham',
-              userRole: 'ADMIN',
-              MaSP: maSP
-            })
+        if (isCloudConfigured()) {
+          const data = await callCloudAPI({
+            action: 'xoa_san_pham',
+            userRole: 'ADMIN',
+            MaSP: maSP
           });
-          const data = await res.json();
 
           if (!data.success) {
-            Swal.fire('Lỗi', data.message || 'Không thể xóa mã khỏi Google Sheet', 'error');
+            Swal.fire('Lỗi', data.message || 'Không thể xóa mã khỏi kho', 'error');
             return;
           }
 
-          await loadDataFromSheets();
+          await loadDataFromSheets({ silent: isSupabaseConfigured() });
         } else {
           // Demo mode
           state.sanPham = state.sanPham.filter(i => i.MaSP.toUpperCase() !== maSP.toUpperCase());
@@ -2250,7 +2582,7 @@ async function submitNewProduct(e) {
       finalImageUrl = await uploadImageToCloudinary(fileInput.files[0]);
     }
 
-    if (state.gasUrl) {
+    if (isCloudConfigured()) {
       const payload = {
         action: 'them_san_pham',
         userRole: role,
@@ -2264,19 +2596,14 @@ async function submitNewProduct(e) {
         GhiChu: ghiChu
       };
 
-      const res = await fetchWithTimeout(state.gasUrl, {
-        method: 'POST',
-        headers: { 'Content-Type': 'text/plain;charset=utf-8' },
-        body: JSON.stringify(payload)
-      });
-      const data = await res.json();
+      const data = await callCloudAPI(payload);
 
       if (!data.success) {
         Swal.fire('Lỗi', data.message || 'Không thể thêm mã mới', 'error');
         return;
       }
 
-      await loadDataFromSheets();
+      await loadDataFromSheets({ silent: isSupabaseConfigured() });
     } else {
       state.sanPham.push({
         MaSP: maSP,
@@ -2469,11 +2796,26 @@ function closeSettingsModal() {
 }
 
 function saveSettings() {
+  const supabaseUrlEl = document.getElementById('config-supabase-url');
+  const supabaseKeyEl = document.getElementById('config-supabase-key');
+  const supabaseUrl = supabaseUrlEl ? supabaseUrlEl.value.trim().replace(/\/+$/, '') : '';
+  const supabaseAnonKey = supabaseKeyEl ? supabaseKeyEl.value.trim() : '';
+
   const gasUrl = document.getElementById('config-gas-url').value.trim();
   const cloudName = document.getElementById('config-cloud-name').value.trim();
   const uploadPreset = document.getElementById('config-upload-preset').value.trim();
 
-  if (gasUrl && gasUrl.includes('/macros/library')) {
+  if (supabaseUrl && !supabaseUrl.startsWith('https://')) {
+    Swal.fire('URL không hợp lệ', 'Supabase Project URL phải bắt đầu bằng https:// (ví dụ: https://xxxx.supabase.co)', 'warning');
+    return;
+  }
+
+  if ((supabaseUrl && !supabaseAnonKey) || (!supabaseUrl && supabaseAnonKey)) {
+    Swal.fire('Thiếu thông tin Supabase', 'Vui lòng nhập đầy đủ cả Project URL và Anon Public Key của Supabase (hoặc để trống cả 2)!', 'warning');
+    return;
+  }
+
+  if (!supabaseUrl && gasUrl && gasUrl.includes('/macros/library')) {
     Swal.fire({
       icon: 'error',
       title: 'Link không hợp lệ',
@@ -2483,10 +2825,20 @@ function saveSettings() {
     return;
   }
 
+  // Nếu đổi cấu hình Supabase thì reset kênh Realtime cũ để kết nối mới
+  if (state.realtimeChannel && state.supabaseClient) {
+    state.supabaseClient.removeChannel(state.realtimeChannel);
+    state.realtimeChannel = null;
+  }
+
+  state.supabaseUrl = supabaseUrl;
+  state.supabaseAnonKey = supabaseAnonKey;
   state.gasUrl = gasUrl;
   state.cloudName = cloudName;
   state.uploadPreset = uploadPreset;
 
+  localStorage.setItem('smartkho_supabase_url', supabaseUrl);
+  localStorage.setItem('smartkho_supabase_key', supabaseAnonKey);
   localStorage.setItem('smartkho_gas_url', gasUrl);
   localStorage.setItem('smartkho_cloud_name', cloudName);
   localStorage.setItem('smartkho_upload_preset', uploadPreset);
@@ -2494,11 +2846,130 @@ function saveSettings() {
   updateConnectionStatus();
   closeSettingsModal();
 
-  if (gasUrl) {
+  if (isCloudConfigured()) {
     loadDataFromSheets();
   } else {
     loadDemoData();
     Swal.fire('Đã lưu', 'Đang sử dụng dữ liệu mẫu (Demo)', 'info');
+  }
+}
+
+// CHUYỂN TOÀN BỘ DỮ LIỆU TỪ GOOGLE SHEETS SANG SUPABASE (1 CHẠM DÀNH CHO ADMIN)
+async function migrateGoogleSheetsToSupabase() {
+  const role = state.currentUser ? (state.currentUser.VaiTro || '').toUpperCase() : '';
+  if (role !== 'ADMIN') {
+    Swal.fire('Hạn chế quyền', '⛔ Chỉ tài khoản ADMIN mới được phép chạy chuyển dữ liệu!', 'error');
+    return;
+  }
+
+  const supabaseUrl = (document.getElementById('config-supabase-url')?.value || state.supabaseUrl || '').trim().replace(/\/+$/, '');
+  const supabaseAnonKey = (document.getElementById('config-supabase-key')?.value || state.supabaseAnonKey || '').trim();
+  const gasUrl = (document.getElementById('config-gas-url')?.value || state.gasUrl || '').trim();
+
+  if (!supabaseUrl || !supabaseAnonKey) {
+    Swal.fire('Thiếu cấu hình Supabase', 'Vui lòng dán <b>Project URL</b> và <b>Anon Public Key</b> của Supabase ở ngay phía trên trước khi bấm chuyển dữ liệu!', 'warning');
+    return;
+  }
+
+  if (!gasUrl || !gasUrl.includes('/exec')) {
+    Swal.fire('Thiếu link Google Sheet', 'Vui lòng giữ link Google Apps Script Web App URL (đuôi /exec) ở ô bên dưới để hệ thống đọc dữ liệu cũ chuyển sang!', 'warning');
+    return;
+  }
+
+  const confirm = await Swal.fire({
+    title: 'Chuyển dữ liệu sang Supabase?',
+    html: `Hệ thống sẽ tự động đọc toàn bộ <b>Vật tư, Work Order, Tài khoản & Lịch sử giao dịch</b> đang có trên Google Sheet và đồng bộ sang <b>Supabase</b>.<br><br><small class="text-slate-500">Yêu cầu: Bạn đã chạy file <code>supabase-setup.sql</code> trong mục SQL Editor của Supabase.</small>`,
+    icon: 'question',
+    showCancelButton: true,
+    confirmButtonColor: '#059669',
+    cancelButtonColor: '#64748b',
+    confirmButtonText: '⚡ Bắt đầu chuyển ngay',
+    cancelButtonText: 'Hủy'
+  });
+
+  if (!confirm.isConfirmed) return;
+
+  // Lưu cấu hình vào state & localStorage luôn
+  state.supabaseUrl = supabaseUrl;
+  state.supabaseAnonKey = supabaseAnonKey;
+  state.gasUrl = gasUrl;
+  localStorage.setItem('smartkho_supabase_url', supabaseUrl);
+  localStorage.setItem('smartkho_supabase_key', supabaseAnonKey);
+  localStorage.setItem('smartkho_gas_url', gasUrl);
+  updateConnectionStatus();
+
+  Swal.fire({
+    title: 'Bước 1/2: Đang đọc dữ liệu từ Google Sheet...',
+    text: 'Vui lòng giữ màn hình trong vài giây...',
+    allowOutsideClick: false,
+    didOpen: () => Swal.showLoading()
+  });
+
+  try {
+    const resSheet = await fetchWithTimeout(`${gasUrl}?action=get_all&role=ADMIN`, {}, 20000);
+    const sheetData = await resSheet.json();
+    if (!sheetData || !sheetData.success) {
+      throw new Error((sheetData && (sheetData.error || sheetData.message)) || 'Không đọc được dữ liệu từ Google Sheet!');
+    }
+
+    const sanPham = sheetData.sanPham || [];
+    const workOrders = sheetData.workOrders || [];
+    const lichSuOldestFirst = [...(sheetData.lichSu || [])].reverse();
+    const users = sheetData.users || [];
+
+    Swal.update({
+      title: 'Bước 2/2: Đang nạp dữ liệu lên Supabase...',
+      text: `Đang chuyển ${sanPham.length} vật tư, ${workOrders.length} WO, ${lichSuOldestFirst.length} lịch sử...`
+    });
+
+    const client = getSupabaseClient();
+    const { data: importRes, error: importErr } = await client.rpc('smartkho_api', {
+      payload: {
+        action: 'import_from_sheets',
+        userRole: 'ADMIN',
+        sanPham: sanPham,
+        workOrders: workOrders,
+        lichSu: lichSuOldestFirst,
+        users: users
+      }
+    });
+
+    if (importErr) {
+      throw new Error(importErr.message || 'Lỗi gọi hàm smartkho_api trên Supabase! Hãy kiểm tra đã chạy file supabase-setup.sql chưa.');
+    }
+
+    if (!importRes || !importRes.success) {
+      throw new Error((importRes && importRes.message) || 'Không thể lưu dữ liệu vào Supabase!');
+    }
+
+    closeSettingsModal();
+    await loadDataFromSheets({ silent: true });
+
+    Swal.fire({
+      icon: 'success',
+      title: '🎉 Chuyển sang Supabase thành công!',
+      html: `
+        <div class="text-left text-xs space-y-1.5 bg-emerald-50 p-3 rounded-xl border border-emerald-200 text-slate-700">
+          <p>✅ <b>Vật tư kho:</b> ${sanPham.length} mã</p>
+          <p>✅ <b>Work Orders:</b> ${workOrders.length} lệnh</p>
+          <p>✅ <b>Lịch sử giao dịch:</b> ${lichSuOldestFirst.length} dòng</p>
+          <p>✅ <b>Tài khoản nhân sự:</b> ${users.length} tài khoản</p>
+        </div>
+        <p class="text-[11px] text-slate-500 mt-3 text-left leading-relaxed">
+          💡 <b>Lưu ý nhỏ:</b> Các tài khoản nhân sự mới chuyển sang có mật khẩu mặc định là <code>123456</code> (nhân sự có thể tự đổi sau khi đăng nhập).<br>
+          Để <b>mọi điện thoại mới</b> tự kết nối Supabase mà không cần nhập lại, hãy dán URL & Key vào <code>DEFAULT_CONFIG</code> ở đầu file <code>app.js</code> rồi upload lên GitHub!
+        </p>
+      `,
+      confirmButtonColor: '#059669',
+      confirmButtonText: 'Hoàn tất'
+    });
+  } catch (err) {
+    Swal.fire({
+      icon: 'error',
+      title: 'Chuyển dữ liệu thất bại',
+      html: `<span class="text-xs text-rose-600 font-medium">${err.message}</span>`,
+      confirmButtonColor: '#3b82f6'
+    });
   }
 }
 
@@ -2664,27 +3135,22 @@ async function submitAddUser(e) {
   });
 
   try {
-    if (state.gasUrl) {
-      const res = await fetchWithTimeout(state.gasUrl, {
-        method: 'POST',
-        headers: { 'Content-Type': 'text/plain;charset=utf-8' },
-        body: JSON.stringify({
-          action: 'tao_tai_khoan',
-          callerRole: callerRole,
-          username: username,
-          password: password,
-          hoTen: fullName,
-          role: targetRole
-        })
+    if (isCloudConfigured()) {
+      const data = await callCloudAPI({
+        action: 'tao_tai_khoan',
+        callerRole: callerRole,
+        username: username,
+        password: password,
+        hoTen: fullName,
+        role: targetRole
       });
-      const data = await res.json();
 
       if (!data.success) {
-        Swal.fire('Không thể tạo tài khoản', data.message || 'Lỗi khi lưu lên Google Sheet', 'error');
+        Swal.fire('Không thể tạo tài khoản', data.message || 'Lỗi khi lưu tài khoản', 'error');
         return;
       }
 
-      await loadDataFromSheets();
+      await loadDataFromSheets({ silent: isSupabaseConfigured() });
     } else {
       // Demo mode
       if (DEMO_USERS[username] || state.users.some(u => u.TenDangNhap.toLowerCase() === username)) {
@@ -2759,24 +3225,19 @@ function deleteUser(targetUsername, targetRole) {
       });
 
       try {
-        if (state.gasUrl) {
-          const res = await fetchWithTimeout(state.gasUrl, {
-            method: 'POST',
-            headers: { 'Content-Type': 'text/plain;charset=utf-8' },
-            body: JSON.stringify({
-              action: 'xoa_tai_khoan',
-              callerRole: callerRole,
-              targetUsername: targetUsername
-            })
+        if (isCloudConfigured()) {
+          const data = await callCloudAPI({
+            action: 'xoa_tai_khoan',
+            callerRole: callerRole,
+            targetUsername: targetUsername
           });
-          const data = await res.json();
 
           if (!data.success) {
-            Swal.fire('Lỗi', data.message || 'Không thể xóa tài khoản trên Google Sheet', 'error');
+            Swal.fire('Lỗi', data.message || 'Không thể xóa tài khoản', 'error');
             return;
           }
 
-          await loadDataFromSheets();
+          await loadDataFromSheets({ silent: isSupabaseConfigured() });
         } else {
           // Demo mode
           delete DEMO_USERS[targetUsername];
@@ -2877,27 +3338,22 @@ async function submitChangePassword(e) {
   });
 
   try {
-    if (state.gasUrl) {
-      const res = await fetchWithTimeout(state.gasUrl, {
-        method: 'POST',
-        headers: { 'Content-Type': 'text/plain;charset=utf-8' },
-        body: JSON.stringify({
-          action: 'doi_mat_khau',
-          username: targetUsername,
-          oldPassword: oldPassword,
-          newPassword: newPassword,
-          callerRole: callerRole,
-          isResetByAdmin: isResetByAdmin
-        })
+    if (isCloudConfigured()) {
+      const data = await callCloudAPI({
+        action: 'doi_mat_khau',
+        username: targetUsername,
+        oldPassword: oldPassword,
+        newPassword: newPassword,
+        callerRole: callerRole,
+        isResetByAdmin: isResetByAdmin
       });
-      const data = await res.json();
 
       if (!data.success) {
         Swal.fire('Không thành công', data.message || 'Lỗi khi cập nhật mật khẩu', 'error');
         return;
       }
 
-      await loadDataFromSheets();
+      await loadDataFromSheets({ silent: isSupabaseConfigured() });
     } else {
       // Demo mode
       const userKey = targetUsername.toLowerCase();
