@@ -11,8 +11,8 @@
 const DEFAULT_CONFIG = {
   // 1. Cấu hình Supabase Realtime DB (Ưu tiên sử dụng nếu đã điền URL & Key):
   // Dán Project URL và Anon Public Key vào đây rồi up lên GitHub để MỌI MÁY MỚI tự động nhận Live Realtime!
-  supabaseUrl: "",
-  supabaseAnonKey: "",
+  supabaseUrl: "https://chhucxkhfwjrtltjfsom.supabase.co",
+  supabaseAnonKey: "sb_publishable_G6xIEQteCEPaHy6zMYA7RA_UIRildIx",
 
   // 2. Đường link Web App Google Apps Script (Dùng dự phòng hoặc để chuyển dữ liệu sang Supabase):
   gasUrl: "https://script.google.com/macros/s/AKfycbz3jQAR1DSAe64ksRYQnxW6WRziRtgAan-gCjwqLoCRrr5X6qdb1ikayEcCFr5QFUUj/exec",
@@ -256,7 +256,7 @@ let state = {
   historyPage: 1,
   historyPageSize: 20,
   transType: 'XUAT',
-  supabaseUrl: localStorage.getItem('smartkho_supabase_url') || DEFAULT_CONFIG.supabaseUrl || '',
+  supabaseUrl: normalizeSupabaseUrl(localStorage.getItem('smartkho_supabase_url') || DEFAULT_CONFIG.supabaseUrl || ''),
   supabaseAnonKey: localStorage.getItem('smartkho_supabase_key') || DEFAULT_CONFIG.supabaseAnonKey || '',
   supabaseClient: null,
   supabaseClientKeyCache: '',
@@ -270,6 +270,27 @@ let state = {
 };
 
 // ==================== CỔNG KẾT NỐI CLOUD THỐNG NHẤT (SUPABASE REALTIME / GOOGLE SHEETS) ====================
+
+// Tự động chuẩn hóa mọi dạng link Supabase người dùng dán vào về chuẩn https://<project-ref>.supabase.co
+function normalizeSupabaseUrl(raw) {
+  let val = String(raw || '').trim();
+  if (!val) return '';
+  // Trường hợp dán link Dashboard: https://supabase.com/dashboard/project/<ref>/...
+  const dashMatch = val.match(/supabase\.com\/dashboard\/project\/([a-z0-9]+)/i);
+  if (dashMatch && dashMatch[1]) {
+    return `https://${dashMatch[1]}.supabase.co`;
+  }
+  // Trường hợp dán link có đuôi /rest/v1 hoặc đường dẫn phụ: https://<ref>.supabase.co/rest/v1...
+  const apiMatch = val.match(/https?:\/\/([a-z0-9-]+)\.supabase\.co/i);
+  if (apiMatch && apiMatch[1]) {
+    return `https://${apiMatch[1]}.supabase.co`;
+  }
+  // Trường hợp chỉ dán mỗi project ref (VD: abcdefghijklmno)
+  if (/^[a-z0-9]{15,25}$/i.test(val)) {
+    return `https://${val}.supabase.co`;
+  }
+  return val.replace(/\/+$/, '');
+}
 
 function isSupabaseConfigured() {
   return Boolean(
@@ -2798,7 +2819,8 @@ function closeSettingsModal() {
 function saveSettings() {
   const supabaseUrlEl = document.getElementById('config-supabase-url');
   const supabaseKeyEl = document.getElementById('config-supabase-key');
-  const supabaseUrl = supabaseUrlEl ? supabaseUrlEl.value.trim().replace(/\/+$/, '') : '';
+  const supabaseUrl = normalizeSupabaseUrl(supabaseUrlEl ? supabaseUrlEl.value : '');
+  if (supabaseUrlEl && supabaseUrl) supabaseUrlEl.value = supabaseUrl;
   const supabaseAnonKey = supabaseKeyEl ? supabaseKeyEl.value.trim() : '';
 
   const gasUrl = document.getElementById('config-gas-url').value.trim();
@@ -2862,7 +2884,9 @@ async function migrateGoogleSheetsToSupabase() {
     return;
   }
 
-  const supabaseUrl = (document.getElementById('config-supabase-url')?.value || state.supabaseUrl || '').trim().replace(/\/+$/, '');
+  const supabaseUrl = normalizeSupabaseUrl(document.getElementById('config-supabase-url')?.value || state.supabaseUrl || '');
+  const sbInput = document.getElementById('config-supabase-url');
+  if (sbInput && supabaseUrl) sbInput.value = supabaseUrl;
   const supabaseAnonKey = (document.getElementById('config-supabase-key')?.value || state.supabaseAnonKey || '').trim();
   const gasUrl = (document.getElementById('config-gas-url')?.value || state.gasUrl || '').trim();
 
