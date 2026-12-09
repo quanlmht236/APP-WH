@@ -66,6 +66,16 @@
     input, textarea, select {
       user-select: text;
     }
+
+    /* Giao diện nền trong suốt riêng cho tài khoản thukho */
+    body.theme-thukho {
+      background-color: #f8fafc;
+    }
+    body.theme-thukho main .tab-pane .bg-white {
+      background-color: rgba(255, 255, 255, 0.76) !important;
+      backdrop-filter: blur(2px);
+      -webkit-backdrop-filter: blur(2px);
+    }
   </style>
 </head>
 <body class="bg-slate-50 text-slate-800 antialiased min-h-[100dvh] flex flex-col md:flex-row overflow-x-hidden font-sans">
@@ -160,7 +170,9 @@
   </aside>
 
   <!-- ==================== MAIN CONTENT AREA ==================== -->
-  <main class="flex-1 flex flex-col h-[100dvh] overflow-hidden min-w-0">
+  <main class="relative flex-1 flex flex-col h-[100dvh] overflow-hidden min-w-0">
+    <!-- Lớp hình nền trong suốt riêng cho tài khoản thukho -->
+    <div id="thukho-custom-bg" class="hidden pointer-events-none absolute inset-0 z-0 bg-no-repeat bg-cover opacity-30 transition-opacity duration-500" style="background-image: url('bg-thukho.jpg'); background-position: center 38%;"></div>
     
     <!-- Top Header -->
     <header class="h-14 md:h-16 bg-white border-b border-slate-200 px-3 md:px-8 flex items-center justify-between gap-2 shrink-0 glassmorphism z-10">
@@ -221,7 +233,7 @@
     </header>
 
     <!-- Nội dung cuộn được -->
-    <div class="flex-1 overflow-y-auto p-3 sm:p-4 md:p-8 pb-24 md:pb-8 space-y-5 md:space-y-6">
+    <div class="relative z-[1] flex-1 overflow-y-auto p-3 sm:p-4 md:p-8 pb-24 md:pb-8 space-y-5 md:space-y-6">
 
       <!-- ==================== TAB 1: DASHBOARD (CHUYÊN BIỆT 3 THỨ: THÙNG, PALLET, SPOOL) ==================== -->
       <section id="tab-dashboard" class="tab-pane space-y-6">

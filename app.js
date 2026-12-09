@@ -400,6 +400,9 @@ document.addEventListener("DOMContentLoaded", () => {
 // ==================== AUTHENTICATION & PHÂN QUYỀN ====================
 
 function showLoginModal() {
+  document.body.classList.remove('theme-thukho');
+  const thukhoBg = document.getElementById('thukho-custom-bg');
+  if (thukhoBg) thukhoBg.classList.add('hidden');
   document.getElementById('modal-login').classList.remove('hidden');
   lucide.createIcons();
 }
@@ -550,7 +553,14 @@ function applyRolePermissions() {
   if (!state.currentUser) return;
 
   const role = (state.currentUser.VaiTro || 'NHAN_VIEN').toUpperCase();
+  const usernameLower = (state.currentUser.TenDangNhap || '').trim().toLowerCase();
   const hoTen = state.currentUser.HoTen || state.currentUser.TenDangNhap;
+
+  // Bật hình nền trong suốt đặc biệt khi đăng nhập đúng tài khoản "thukho"
+  const isThuKhoCustomBg = usernameLower === 'thukho';
+  document.body.classList.toggle('theme-thukho', isThuKhoCustomBg);
+  const thukhoBg = document.getElementById('thukho-custom-bg');
+  if (thukhoBg) thukhoBg.classList.toggle('hidden', !isThuKhoCustomBg);
 
   document.getElementById('desktop-user-name').textContent = hoTen;
   document.getElementById('desktop-user-avatar').textContent = hoTen.charAt(0).toUpperCase();
