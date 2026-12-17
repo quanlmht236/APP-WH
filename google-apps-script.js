@@ -825,31 +825,38 @@ function doPost(e) {
       return responseJSON({ success: true, message: msg });
     }
 
-    // 7D. ACTION: CHỈNH SỬA SỐ LƯỢNG ĐỊNH MỨC VẬT TƯ TRONG WO (TỪ THỦ KHO TỚI ADMIN)
+    // 7D. ACTION: CHỈNH SỬA MÃ VẬT TƯ / SỐ LƯỢNG ĐỊNH MỨC TRONG WO (TỪ THỦ KHO TỚI ADMIN)
     if (action === "sua_so_luong_work_order") {
       var userRole = String(data.userRole || "").toUpperCase();
       if (userRole !== "ADMIN" && userRole !== "THU_KHO") {
-        return responseJSON({ success: false, message: "⛔ Chỉ Quản trị viên (ADMIN) hoặc Thủ kho mới có quyền sửa số lượng định mức WO!" });
+        return responseJSON({ success: false, message: "⛔ Chỉ Quản trị viên (ADMIN) hoặc Thủ kho mới có quyền sửa vật tư / định mức WO!" });
       }
 
       var maWO = String(data.MaWO || "").trim().toUpperCase();
       var maSP = String(data.MaSP || "").trim().toUpperCase();
+      var maSPMoi = String(data.MaSPMoi || maSP).trim().toUpperCase();
+      var cheDoTon = String(data.cheDoTon || "chuyen").trim().toLowerCase();
+      var nguoi = String(data.NguoiThucHien || userRole);
       var soLuongMoi = Number(data.SoLuongYeuCau);
 
-      if (!maWO || !maSP || isNaN(soLuongMoi) || soLuongMoi <= 0) {
+      if (!maWO || !maSP || !maSPMoi || isNaN(soLuongMoi) || soLuongMoi <= 0) {
         return responseJSON({ success: false, message: "Mã WO, Mã vật tư hoặc Số lượng định mức mới không hợp lệ!" });
       }
 
       var woValues = sheetWO.getDataRange().getValues();
       var woRowIndex = -1;
       var soLuongDaPhat = 0;
+      var dupExists = false;
 
       for (var w = 1; w < woValues.length; w++) {
-        if (String(woValues[w][0]).trim().toUpperCase() === maWO &&
-            String(woValues[w][1]).trim().toUpperCase() === maSP) {
-          woRowIndex = w + 1;
-          soLuongDaPhat = Number(woValues[w][4]) || 0;
-          break;
+        if (String(woValues[w][0]).trim().toUpperCase() === maWO) {
+          var rowCode = String(woValues[w][1]).trim().toUpperCase();
+          if (rowCode === maSP && woRowIndex === -1) {
+            woRowIndex = w + 1;
+            soLuongDaPhat = Number(woValues[w][4]) || 0;
+          } else if (maSPMoi !== maSP && rowCode === maSPMoi) {
+            dupExists = true;
+          }
         }
       }
 
@@ -857,20 +864,88 @@ function doPost(e) {
         return responseJSON({ success: false, message: "Không tìm thấy vật tư [" + maSP + "] trong lệnh " + maWO });
       }
 
-      if (soLuongMoi < soLuongDaPhat) {
+      if (maSPMoi === maSP) {
+        if (soLuongMoi < soLuongDaPhat) {
+          return responseJSON({
+            success: false,
+            message: "Số lượng định mức mới (" + soLuongMoi + ") không được nhỏ hơn số lượng đã phát (" + soLuongDaPhat + ")!"
+          });
+        }
+        var trangThaiMoi = soLuongDaPhat >= soLuongMoi ? "Đã đủ" : (soLuongDaPhat > 0 ? "Đang cấp phát" : "Chưa cấp phát");
+        sheetWO.getRange(woRowIndex, 4).setValue(soLuongMoi);
+        sheetWO.getRange(woRowIndex, 6).setValue(trangThaiMoi);
+        SpreadsheetApp.flush();
         return responseJSON({
-          success: false,
-          message: "Số lượng định mức mới (" + soLuongMoi + ") không được nhỏ hơn số lượng đã phát (" + soLuongDaPhat + ")!"
+          success: true,
+          message: "Đã cập nhật định mức [" + maSP + "] trong lệnh " + maWO + " thành " + soLuongMoi + "!"
         });
       }
 
-      var trangThaiMoi = soLuongDaPhat >= soLuongMoi ? "Đã đủ" : (soLuongDaPhat > 0 ? "Đang cấp phát" : "Chưa cấp phát");
+      if (dupExists) {
+        return responseJSON({ success: false, message: "Vật tư [" + maSPMoi + "] đã tồn tại trong lệnh " + maWO + "!" });
+      }
+
+      var spValues = sheetSP.getDataRange().getValues();
+      var oldSpIdx = -1;
+      var newSpIdx = -1;
+      for (var s = 1; s < spValues.length; s++) {
+        var code = String(spValues[s][0]).trim().toUpperCase();
+        if (code === maSP) oldSpIdx = s;
+        if (code === maSPMoi) newSpIdx = s;
+      }
+      if (newSpIdx === -1) {
+        return responseJSON({ success: false, message: "Không tìm thấy vật tư mới [" + maSPMoi + "] trong kho!" });
+      }
+
+      var newCodeReal = String(spValues[newSpIdx][0]).trim();
+      var newNameReal = String(spValues[newSpIdx][1] || newCodeReal);
+      var newTon = Number(spValues[newSpIdx][4]) || 0;
+      var daPhatMoi = 0;
+      var msgNote = "";
+      var ts = Utilities.formatDate(new Date(), Session.getScriptTimeZone(), "yyyyMMdd-HHmmss");
+
+      if (soLuongDaPhat > 0) {
+        if (cheDoTon === "chuyen") {
+          if (soLuongMoi < soLuongDaPhat) {
+            return responseJSON({ success: false, message: "Định mức mới (" + soLuongMoi + ") không được nhỏ hơn số lượng đã phát (" + soLuongDaPhat + ")!" });
+          }
+          if (newTon < soLuongDaPhat) {
+            return responseJSON({ success: false, message: "Tồn kho mã mới [" + newCodeReal + "] không đủ! Hiện còn: " + newTon + ", cần: " + soLuongDaPhat });
+          }
+          if (oldSpIdx !== -1) {
+            var oldTonMoi = (Number(spValues[oldSpIdx][4]) || 0) + soLuongDaPhat;
+            sheetSP.getRange(oldSpIdx + 1, 5).setValue(oldTonMoi);
+            sheetLS.appendRow(["HT-" + ts + "-1", new Date(), "Nhập kho", spValues[oldSpIdx][0], spValues[oldSpIdx][1], soLuongDaPhat, maWO, nguoi, "", "Hoàn trả tồn do đổi mã VT sang " + newCodeReal + " (WO " + maWO + ")"]);
+          }
+          sheetSP.getRange(newSpIdx + 1, 5).setValue(newTon - soLuongDaPhat);
+          sheetLS.appendRow(["DC-" + ts + "-2", new Date(), "Xuất kho", newCodeReal, newNameReal, soLuongDaPhat, maWO, nguoi, "", "Điều chuyển phát từ mã " + maSP + " (WO " + maWO + ")"]);
+          daPhatMoi = soLuongDaPhat;
+          msgNote = " (Đã hoàn +" + soLuongDaPhat + " mã cũ và trừ -" + soLuongDaPhat + " mã mới).";
+        } else if (cheDoTon === "hoan_cu") {
+          if (oldSpIdx !== -1) {
+            var oldTonMoi2 = (Number(spValues[oldSpIdx][4]) || 0) + soLuongDaPhat;
+            sheetSP.getRange(oldSpIdx + 1, 5).setValue(oldTonMoi2);
+            sheetLS.appendRow(["HT-" + ts + "-1", new Date(), "Nhập kho", spValues[oldSpIdx][0], spValues[oldSpIdx][1], soLuongDaPhat, maWO, nguoi, "", "Hoàn trả tồn do đổi mã VT sang " + newCodeReal + " (WO " + maWO + ")"]);
+          }
+          daPhatMoi = 0;
+          msgNote = " (Đã hoàn +" + soLuongDaPhat + " mã cũ, mã mới đặt Đã phát = 0).";
+        } else {
+          daPhatMoi = 0;
+          msgNote = " (Không thay đổi tồn kho, mã mới đặt Đã phát = 0).";
+        }
+      }
+
+      var ttMoi = daPhatMoi >= soLuongMoi ? "Đã đủ" : (daPhatMoi > 0 ? "Đang cấp phát" : "Chưa cấp phát");
+      sheetWO.getRange(woRowIndex, 2).setValue(newCodeReal);
+      sheetWO.getRange(woRowIndex, 3).setValue(newNameReal);
       sheetWO.getRange(woRowIndex, 4).setValue(soLuongMoi);
-      sheetWO.getRange(woRowIndex, 6).setValue(trangThaiMoi);
+      sheetWO.getRange(woRowIndex, 5).setValue(daPhatMoi);
+      sheetWO.getRange(woRowIndex, 6).setValue(ttMoi);
+      SpreadsheetApp.flush();
 
       return responseJSON({
         success: true,
-        message: "Đã cập nhật định mức [" + maSP + "] trong lệnh " + maWO + " thành " + soLuongMoi + "!"
+        message: "Đã đổi [" + maSP + "] → [" + newCodeReal + "] (định mức " + soLuongMoi + ") trong lệnh " + maWO + "!" + msgNote
       });
     }
     

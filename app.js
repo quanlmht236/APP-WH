@@ -1236,7 +1236,7 @@ function renderWorkOrders() {
             </div>
             <div class="flex items-center gap-1 shrink-0">
               ${canManageWO ? `
-                <button onclick="editWOItemQuantity('${wo.MaWO}', '${it.MaSP}', ${iReq}, ${iIss})" title="Sửa số lượng định mức (Thủ kho / Admin)" class="p-1 rounded-lg bg-white hover:bg-amber-100 text-slate-500 hover:text-amber-700 border border-slate-200 transition">
+                <button onclick="editWOItemQuantity('${wo.MaWO}', '${it.MaSP}', ${iReq}, ${iIss})" title="Sửa mã vật tư / định mức (Quản lý / Admin)" class="p-1 rounded-lg bg-white hover:bg-amber-100 text-slate-500 hover:text-amber-700 border border-slate-200 transition">
                   <i data-lucide="edit-3" class="w-3 h-3"></i>
                 </button>
                 <button onclick="deleteWOItem('${wo.MaWO}', '${it.MaSP}', ${iIss}, ${items.length})" title="Xóa vật tư này khỏi WO (Thủ kho / Admin)" class="p-1 rounded-lg bg-white hover:bg-rose-100 text-slate-400 hover:text-rose-600 border border-slate-200 transition">
@@ -1660,62 +1660,161 @@ function closeAddWOModal() {
 async function editWOItemQuantity(maWO, maSP, currentReq, currentIss) {
   const role = state.currentUser ? (state.currentUser.VaiTro || '').toUpperCase() : 'NHAN_VIEN';
   if (role !== 'ADMIN' && role !== 'THU_KHO') {
-    Swal.fire('Hạn chế quyền', '⛔ Chỉ Thủ kho và Quản trị viên (ADMIN) mới có quyền sửa định mức WO!', 'info');
+    Swal.fire('Hạn chế quyền', '⛔ Chỉ Quản lý (Thủ kho) và Quản trị viên (ADMIN) mới có quyền sửa vật tư / định mức WO!', 'info');
     return;
   }
 
-  const minAllowed = Math.max(1, Number(currentIss) || 0);
-  const { value: newQtyRaw, isConfirmed } = await Swal.fire({
-    title: `Sửa định mức [${maSP}]`,
-    html: `<p class="text-xs text-slate-600">Lệnh <b>${maWO}</b> • Đã phát: <b class="text-blue-600">${currentIss}</b><br>Định mức mới phải ≥ <b>${minAllowed}</b></p>`,
-    input: 'number',
-    inputValue: currentReq,
-    inputAttributes: {
-      min: minAllowed,
-      step: 1
-    },
+  const issuedNum = Number(currentIss) || 0;
+  const woObj = state.workOrders.find(w => w.MaWO.toUpperCase() === String(maWO).toUpperCase());
+  const otherSPSet = new Set(
+    (woObj && Array.isArray(woObj.items) ? woObj.items : [])
+      .map(i => String(i.MaSP || '').toUpperCase())
+      .filter(code => code !== String(maSP).toUpperCase())
+  );
+
+  const optionsHtml = state.sanPham.map(sp => {
+    const isCurrent = sp.MaSP.toUpperCase() === String(maSP).toUpperCase();
+    const isDup = otherSPSet.has(sp.MaSP.toUpperCase());
+    const extra = isCurrent ? 'Hiện tại' : (isDup ? 'Đã có trong WO' : `Tồn: ${sp.SoLuongTon}`);
+    const label = formatShortOptionText(sp.DanhMuc, sp.TenSP, sp.MaSP, extra);
+    return `<option value="${sp.MaSP}" ${isCurrent ? 'selected' : ''} ${isDup ? 'disabled' : ''}>${label}</option>`;
+  }).join('');
+
+  const { value: formVal, isConfirmed } = await Swal.fire({
+    title: `Sửa vật tư trong [${maWO}]`,
+    html: `
+      <div class="text-left space-y-3 mt-1">
+        <p class="text-xs text-slate-500 text-center">Mã hiện tại: <b class="font-mono text-slate-800">${maSP}</b> • Đã phát: <b class="text-blue-600">${issuedNum}</b></p>
+
+        <div>
+          <label class="block text-xs font-semibold text-slate-700 mb-1">Mã vật tư</label>
+          <select id="swal-edit-wo-masp" class="w-full px-3 py-2 rounded-xl border border-slate-300 text-xs font-medium bg-white focus:outline-none focus:ring-2 focus:ring-amber-500">
+            ${optionsHtml}
+          </select>
+        </div>
+
+        <div id="swal-edit-wo-stock-mode-box" class="hidden p-2.5 rounded-xl bg-amber-50 border border-amber-200 space-y-1.5">
+          <label class="block text-[11px] font-bold text-amber-900">⚠️ Mã cũ đã phát ${issuedNum} đơn vị — Xử lý tồn kho:</label>
+          <select id="swal-edit-wo-stock-mode" class="w-full px-2.5 py-2 rounded-lg border border-amber-300 text-xs bg-white font-medium">
+            <option value="chuyen">Hoàn mã cũ (+${issuedNum}) &amp; trừ mã mới (-${issuedNum}), giữ Đã phát = ${issuedNum}</option>
+            <option value="hoan_cu">Chỉ hoàn mã cũ (+${issuedNum}), đặt mã mới Đã phát = 0</option>
+            <option value="giu_nguyen">Không đổi tồn kho, đặt mã mới Đã phát = 0</option>
+          </select>
+        </div>
+
+        <div>
+          <label class="block text-xs font-semibold text-slate-700 mb-1">Số lượng định mức mới *</label>
+          <input type="number" id="swal-edit-wo-qty" value="${currentReq}" min="${Math.max(1, issuedNum)}" step="1" class="w-full px-3 py-2 rounded-xl border border-slate-300 text-sm font-bold focus:outline-none focus:ring-2 focus:ring-amber-500">
+          <p id="swal-edit-wo-qty-hint" class="text-[11px] text-slate-400 mt-1">Tối thiểu: <b>${Math.max(1, issuedNum)}</b></p>
+        </div>
+      </div>
+    `,
     showCancelButton: true,
     confirmButtonColor: '#d97706',
     cancelButtonColor: '#64748b',
-    confirmButtonText: 'Lưu định mức mới',
+    confirmButtonText: 'Lưu thay đổi',
     cancelButtonText: 'Hủy',
-    inputValidator: (value) => {
-      const num = Number(value);
-      if (!value || isNaN(num) || num <= 0) return 'Vui lòng nhập số lượng hợp lệ (> 0)!';
-      if (num < minAllowed) return `Không được nhỏ hơn số lượng đã phát (${currentIss})!`;
-      return null;
+    didOpen: () => {
+      const selSP = document.getElementById('swal-edit-wo-masp');
+      const modeBox = document.getElementById('swal-edit-wo-stock-mode-box');
+      const selMode = document.getElementById('swal-edit-wo-stock-mode');
+      const qtyInput = document.getElementById('swal-edit-wo-qty');
+      const qtyHint = document.getElementById('swal-edit-wo-qty-hint');
+
+      const syncConstraints = () => {
+        const isChanged = selSP.value.toUpperCase() !== String(maSP).toUpperCase();
+        if (modeBox) modeBox.classList.toggle('hidden', !(isChanged && issuedNum > 0));
+        const keepIssued = !isChanged || (selMode && selMode.value === 'chuyen');
+        const minVal = keepIssued ? Math.max(1, issuedNum) : 1;
+        qtyInput.min = minVal;
+        qtyHint.innerHTML = keepIssued && issuedNum > 0
+          ? `Tối thiểu: <b>${minVal}</b> (không nhỏ hơn số đã phát)`
+          : `Tối thiểu: <b>1</b>`;
+      };
+
+      selSP.addEventListener('change', syncConstraints);
+      if (selMode) selMode.addEventListener('change', syncConstraints);
+      syncConstraints();
+    },
+    preConfirm: () => {
+      const newMaSP = document.getElementById('swal-edit-wo-masp').value;
+      const newQty = Number(document.getElementById('swal-edit-wo-qty').value);
+      const isChanged = newMaSP.toUpperCase() !== String(maSP).toUpperCase();
+      const cheDoTon = (isChanged && issuedNum > 0)
+        ? document.getElementById('swal-edit-wo-stock-mode').value
+        : 'chuyen';
+      const keepIssued = !isChanged || cheDoTon === 'chuyen';
+      const minVal = keepIssued ? Math.max(1, issuedNum) : 1;
+
+      if (!newMaSP) {
+        Swal.showValidationMessage('Vui lòng chọn mã vật tư!');
+        return false;
+      }
+      if (!newQty || isNaN(newQty) || newQty <= 0) {
+        Swal.showValidationMessage('Vui lòng nhập số lượng hợp lệ (> 0)!');
+        return false;
+      }
+      if (newQty < minVal) {
+        Swal.showValidationMessage(`Không được nhỏ hơn số lượng đã phát (${issuedNum})!`);
+        return false;
+      }
+      return { newMaSP, newQty, cheDoTon, isChanged };
     }
   });
 
-  if (!isConfirmed) return;
-  const newQty = Number(newQtyRaw);
-  if (newQty === Number(currentReq)) return;
+  if (!isConfirmed || !formVal) return;
+  const { newMaSP, newQty, cheDoTon, isChanged } = formVal;
+  if (!isChanged && newQty === Number(currentReq)) return;
 
   Swal.fire({
-    title: `Đang cập nhật ${maSP}...`,
+    title: isChanged ? `Đang đổi ${maSP} → ${newMaSP}...` : `Đang cập nhật ${maSP}...`,
     allowOutsideClick: false,
     didOpen: () => Swal.showLoading()
   });
 
   try {
+    const nguoi = state.currentUser ? (state.currentUser.HoTen || state.currentUser.TenDangNhap) : role;
     if (isCloudConfigured()) {
       const data = await callCloudAPI({
         action: 'sua_so_luong_work_order',
         userRole: role,
         MaWO: maWO,
         MaSP: maSP,
-        SoLuongYeuCau: newQty
+        MaSPMoi: newMaSP,
+        SoLuongYeuCau: newQty,
+        cheDoTon: cheDoTon,
+        NguoiThucHien: nguoi
       });
       if (!data.success) {
-        Swal.fire('Lỗi', data.message || 'Không thể cập nhật định mức', 'error');
+        Swal.fire('Lỗi', data.message || 'Không thể cập nhật vật tư trong WO', 'error');
         return;
       }
       await loadDataFromSheets({ silent: isSupabaseConfigured() });
+      Swal.fire('Thành công!', data.message || `Đã cập nhật vật tư trong lệnh ${maWO}.`, 'success');
     } else {
       const wo = state.workOrders.find(w => w.MaWO.toUpperCase() === String(maWO).toUpperCase());
       if (wo && Array.isArray(wo.items)) {
         const it = wo.items.find(i => i.MaSP.toUpperCase() === String(maSP).toUpperCase());
-        if (it) {
+        const newSP = state.sanPham.find(s => s.MaSP.toUpperCase() === newMaSP.toUpperCase());
+        if (it && newSP) {
+          if (isChanged && issuedNum > 0) {
+            const oldSP = state.sanPham.find(s => s.MaSP.toUpperCase() === String(maSP).toUpperCase());
+            if (cheDoTon === 'chuyen') {
+              if ((Number(newSP.SoLuongTon) || 0) < issuedNum) {
+                Swal.fire('Kho không đủ', `Tồn kho [${newSP.MaSP}] chỉ còn ${newSP.SoLuongTon}, cần ${issuedNum}!`, 'error');
+                return;
+              }
+              if (oldSP) oldSP.SoLuongTon += issuedNum;
+              newSP.SoLuongTon -= issuedNum;
+            } else if (cheDoTon === 'hoan_cu') {
+              if (oldSP) oldSP.SoLuongTon += issuedNum;
+              it.SoLuongDaPhat = 0;
+            } else {
+              it.SoLuongDaPhat = 0;
+            }
+          }
+          it.MaSP = newSP.MaSP;
+          it.TenSP = newSP.TenSP;
           it.SoLuongYeuCau = newQty;
           it.SoLuongConLai = Math.max(0, newQty - it.SoLuongDaPhat);
           it.TrangThai = it.SoLuongConLai === 0 ? 'Đã đủ' : (it.SoLuongDaPhat > 0 ? 'Đang cấp phát' : 'Chưa cấp phát');
@@ -1726,9 +1825,8 @@ async function editWOItemQuantity(maWO, maSP, currentReq, currentIss) {
         wo.TrangThai = wo.SoLuongConLai === 0 ? 'Đã đủ' : (wo.SoLuongDaPhat > 0 ? 'Đang cấp phát' : 'Chưa cấp phát');
         renderAllViews();
       }
+      Swal.fire('Thành công!', `Đã cập nhật [${maWO}] thành công.`, 'success');
     }
-
-    Swal.fire('Thành công!', `Đã cập nhật định mức [${maSP}] trong lệnh ${maWO} thành ${newQty}.`, 'success');
   } catch (err) {
     Swal.fire('Lỗi', err.message, 'error');
   }

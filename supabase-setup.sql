@@ -133,9 +133,12 @@ DECLARE
   v_is_reset BOOLEAN;
   v_nd RECORD;
   v_sp RECORD;
+  v_sp_moi RECORD;
   v_wo RECORD;
 
   v_ma_sp TEXT;
+  v_ma_sp_moi TEXT;
+  v_che_do_ton TEXT;
   v_ten_sp TEXT;
   v_danh_muc TEXT;
   v_dvt TEXT;
@@ -654,14 +657,17 @@ BEGIN
 
   IF v_action = 'sua_so_luong_work_order' THEN
     IF v_user_role NOT IN ('ADMIN', 'THU_KHO') THEN
-      RETURN jsonb_build_object('success', false, 'message', '⛔ Chỉ Quản trị viên (ADMIN) hoặc Thủ kho mới có quyền sửa số lượng định mức WO!');
+      RETURN jsonb_build_object('success', false, 'message', '⛔ Chỉ Quản trị viên (ADMIN) hoặc Thủ kho mới có quyền sửa vật tư / định mức WO!');
     END IF;
 
     v_ma_wo := UPPER(BTRIM(COALESCE(payload->>'MaWO', '')));
     v_ma_sp := UPPER(BTRIM(COALESCE(payload->>'MaSP', '')));
+    v_ma_sp_moi := UPPER(BTRIM(COALESCE(NULLIF(payload->>'MaSPMoi', ''), v_ma_sp)));
+    v_che_do_ton := LOWER(BTRIM(COALESCE(NULLIF(payload->>'cheDoTon', ''), 'chuyen')));
+    v_nguoi := COALESCE(NULLIF(BTRIM(payload->>'NguoiThucHien'), ''), v_user_role);
     v_so_luong := COALESCE((payload->>'SoLuongYeuCau')::integer, 0);
 
-    IF v_ma_wo = '' OR v_ma_sp = '' OR v_so_luong <= 0 THEN
+    IF v_ma_wo = '' OR v_ma_sp = '' OR v_ma_sp_moi = '' OR v_so_luong <= 0 THEN
       RETURN jsonb_build_object('success', false, 'message', 'Mã WO, Mã vật tư hoặc Số lượng định mức mới không hợp lệ!');
     END IF;
 
@@ -670,24 +676,118 @@ BEGIN
       RETURN jsonb_build_object('success', false, 'message', 'Không tìm thấy vật tư [' || v_ma_sp || '] trong lệnh ' || v_ma_wo);
     END IF;
 
-    IF v_so_luong < v_wo.so_luong_da_phat THEN
-      RETURN jsonb_build_object(
-        'success', false,
-        'message', 'Số lượng định mức mới (' || v_so_luong || ') không được nhỏ hơn số lượng đã phát (' || v_wo.so_luong_da_phat || ')!'
-      );
+    -- Trường hợp 1: Giữ nguyên mã vật tư, chỉ sửa định mức
+    IF v_ma_sp_moi = v_ma_sp THEN
+      IF v_so_luong < v_wo.so_luong_da_phat THEN
+        RETURN jsonb_build_object(
+          'success', false,
+          'message', 'Số lượng định mức mới (' || v_so_luong || ') không được nhỏ hơn số lượng đã phát (' || v_wo.so_luong_da_phat || ')!'
+        );
+      END IF;
+
+      v_trang_thai_moi := CASE
+        WHEN v_wo.so_luong_da_phat >= v_so_luong THEN 'Đã đủ'
+        WHEN v_wo.so_luong_da_phat > 0 THEN 'Đang cấp phát'
+        ELSE 'Chưa cấp phát'
+      END;
+
+      UPDATE public.work_order
+      SET so_luong_yeu_cau = v_so_luong, trang_thai = v_trang_thai_moi
+      WHERE id = v_wo.id;
+
+      RETURN jsonb_build_object('success', true, 'message', 'Đã cập nhật định mức [' || v_ma_sp || '] trong lệnh ' || v_ma_wo || ' thành ' || v_so_luong || '!');
+    END IF;
+
+    -- Trường hợp 2: Đổi sang mã vật tư khác
+    IF EXISTS (SELECT 1 FROM public.work_order WHERE UPPER(ma_wo) = v_ma_wo AND UPPER(ma_sp) = v_ma_sp_moi) THEN
+      RETURN jsonb_build_object('success', false, 'message', 'Vật tư [' || v_ma_sp_moi || '] đã tồn tại trong lệnh ' || v_ma_wo || '!');
+    END IF;
+
+    -- Khóa 2 dòng vật tư theo thứ tự tăng dần để tránh deadlock khi đổi mã đồng thời
+    IF COALESCE(v_wo.so_luong_da_phat, 0) > 0 AND v_che_do_ton IN ('chuyen', 'hoan_cu') THEN
+      PERFORM 1 FROM public.san_pham
+      WHERE UPPER(ma_sp) IN (v_ma_sp, v_ma_sp_moi)
+      ORDER BY ma_sp ASC
+      FOR UPDATE;
+    END IF;
+
+    SELECT * INTO v_sp_moi FROM public.san_pham WHERE UPPER(ma_sp) = v_ma_sp_moi LIMIT 1;
+    IF NOT FOUND THEN
+      RETURN jsonb_build_object('success', false, 'message', 'Không tìm thấy vật tư mới [' || v_ma_sp_moi || '] trong kho!');
+    END IF;
+
+    v_da_phat_moi := 0;
+    v_msg_hoan_tra := '';
+
+    IF COALESCE(v_wo.so_luong_da_phat, 0) > 0 THEN
+      IF v_che_do_ton = 'chuyen' THEN
+        IF v_so_luong < v_wo.so_luong_da_phat THEN
+          RETURN jsonb_build_object(
+            'success', false,
+            'message', 'Định mức mới (' || v_so_luong || ') không được nhỏ hơn số lượng đã phát (' || v_wo.so_luong_da_phat || ') khi giữ nguyên số đã phát!'
+          );
+        END IF;
+
+        IF v_sp_moi.so_luong_ton < v_wo.so_luong_da_phat THEN
+          RETURN jsonb_build_object(
+            'success', false,
+            'message', 'Tồn kho mã mới [' || v_sp_moi.ma_sp || '] không đủ để chuyển phát! Hiện còn: ' || v_sp_moi.so_luong_ton || ', cần: ' || v_wo.so_luong_da_phat
+          );
+        END IF;
+
+        SELECT * INTO v_sp FROM public.san_pham WHERE UPPER(ma_sp) = v_ma_sp LIMIT 1;
+        IF FOUND THEN
+          UPDATE public.san_pham SET so_luong_ton = so_luong_ton + v_wo.so_luong_da_phat WHERE ma_sp = v_sp.ma_sp;
+          v_ma_gd := 'HT-' || v_ma_gd_ts || '-' || UPPER(SUBSTR(MD5(RANDOM()::TEXT), 1, 3));
+          INSERT INTO public.lich_su (ma_giao_dich, ngay_gio, loai_giao_dich, ma_sp, ten_sp, so_luong, ma_wo, nguoi_thuc_hien, hinh_anh, ghi_chu)
+          VALUES (v_ma_gd, v_now_vn, 'Nhập kho', v_sp.ma_sp, v_sp.ten_sp, v_wo.so_luong_da_phat, v_ma_wo, v_nguoi, '', 'Hoàn trả tồn do đổi mã VT sang ' || v_sp_moi.ma_sp || ' (WO ' || v_ma_wo || ')');
+        END IF;
+
+        UPDATE public.san_pham SET so_luong_ton = so_luong_ton - v_wo.so_luong_da_phat WHERE ma_sp = v_sp_moi.ma_sp;
+        v_ma_gd := 'DC-' || v_ma_gd_ts || '-' || UPPER(SUBSTR(MD5(RANDOM()::TEXT), 1, 3));
+        INSERT INTO public.lich_su (ma_giao_dich, ngay_gio, loai_giao_dich, ma_sp, ten_sp, so_luong, ma_wo, nguoi_thuc_hien, hinh_anh, ghi_chu)
+        VALUES (v_ma_gd, v_now_vn, 'Xuất kho', v_sp_moi.ma_sp, v_sp_moi.ten_sp, v_wo.so_luong_da_phat, v_ma_wo, v_nguoi, '', 'Điều chuyển phát từ mã ' || v_wo.ma_sp || ' (WO ' || v_ma_wo || ')');
+
+        v_da_phat_moi := v_wo.so_luong_da_phat;
+        v_msg_hoan_tra := ' (Đã hoàn +' || v_wo.so_luong_da_phat || ' mã cũ và trừ -' || v_wo.so_luong_da_phat || ' mã mới).';
+
+      ELSIF v_che_do_ton = 'hoan_cu' THEN
+        SELECT * INTO v_sp FROM public.san_pham WHERE UPPER(ma_sp) = v_ma_sp LIMIT 1;
+        IF FOUND THEN
+          UPDATE public.san_pham SET so_luong_ton = so_luong_ton + v_wo.so_luong_da_phat WHERE ma_sp = v_sp.ma_sp;
+          v_ma_gd := 'HT-' || v_ma_gd_ts || '-' || UPPER(SUBSTR(MD5(RANDOM()::TEXT), 1, 3));
+          INSERT INTO public.lich_su (ma_giao_dich, ngay_gio, loai_giao_dich, ma_sp, ten_sp, so_luong, ma_wo, nguoi_thuc_hien, hinh_anh, ghi_chu)
+          VALUES (v_ma_gd, v_now_vn, 'Nhập kho', v_sp.ma_sp, v_sp.ten_sp, v_wo.so_luong_da_phat, v_ma_wo, v_nguoi, '', 'Hoàn trả tồn do đổi mã VT sang ' || v_sp_moi.ma_sp || ' (WO ' || v_ma_wo || ')');
+        END IF;
+
+        v_da_phat_moi := 0;
+        v_msg_hoan_tra := ' (Đã hoàn +' || v_wo.so_luong_da_phat || ' mã cũ, mã mới đặt Đã phát = 0).';
+
+      ELSE
+        v_da_phat_moi := 0;
+        v_msg_hoan_tra := ' (Không thay đổi tồn kho, mã mới đặt Đã phát = 0).';
+      END IF;
     END IF;
 
     v_trang_thai_moi := CASE
-      WHEN v_wo.so_luong_da_phat >= v_so_luong THEN 'Đã đủ'
-      WHEN v_wo.so_luong_da_phat > 0 THEN 'Đang cấp phát'
+      WHEN v_da_phat_moi >= v_so_luong THEN 'Đã đủ'
+      WHEN v_da_phat_moi > 0 THEN 'Đang cấp phát'
       ELSE 'Chưa cấp phát'
     END;
 
     UPDATE public.work_order
-    SET so_luong_yeu_cau = v_so_luong, trang_thai = v_trang_thai_moi
+    SET
+      ma_sp = v_sp_moi.ma_sp,
+      ten_sp = v_sp_moi.ten_sp,
+      so_luong_yeu_cau = v_so_luong,
+      so_luong_da_phat = v_da_phat_moi,
+      trang_thai = v_trang_thai_moi
     WHERE id = v_wo.id;
 
-    RETURN jsonb_build_object('success', true, 'message', 'Đã cập nhật định mức [' || v_ma_sp || '] trong lệnh ' || v_ma_wo || ' thành ' || v_so_luong || '!');
+    RETURN jsonb_build_object(
+      'success', true,
+      'message', 'Đã đổi [' || v_ma_sp || '] → [' || v_sp_moi.ma_sp || '] (định mức ' || v_so_luong || ') trong lệnh ' || v_ma_wo || '!' || v_msg_hoan_tra
+    );
   END IF;
 
   IF v_action = 'xoa_item_work_order' THEN
