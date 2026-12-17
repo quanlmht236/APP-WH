@@ -1741,26 +1741,50 @@ async function deleteWOItem(maWO, maSP, currentIss, totalItemsInWO) {
     return;
   }
 
+  const issuedNum = Number(currentIss) || 0;
   let warningNotes = `Xóa mã <b>${maSP}</b> khỏi lệnh <b>${maWO}</b>?`;
-  if (Number(currentIss) > 0) {
-    warningNotes += `<br><span class="text-rose-600 font-semibold text-xs">⚠️ Lưu ý: Vật tư này đã từng ghi nhận phát ${currentIss} đơn vị trong WO!</span>`;
+  if (issuedNum > 0) {
+    warningNotes += `<br><span class="text-rose-600 font-semibold text-xs">⚠️ Vật tư này đã phát <b>${issuedNum}</b> đơn vị trong WO. Chọn cách xử lý số lượng tồn kho:</span>`;
   }
   if (Number(totalItemsInWO) <= 1) {
     warningNotes += `<br><span class="text-amber-700 font-semibold text-xs">Đây là vật tư duy nhất trong lệnh, xóa xong sẽ gỡ luôn lệnh ${maWO}.</span>`;
   }
 
-  const confirm = await Swal.fire({
-    title: 'Xóa vật tư tạo nhầm?',
-    html: `<p class="text-sm text-slate-600">${warningNotes}</p>`,
-    icon: 'warning',
-    showCancelButton: true,
-    confirmButtonColor: '#dc2626',
-    cancelButtonColor: '#64748b',
-    confirmButtonText: 'Xóa vật tư này',
-    cancelButtonText: 'Hủy'
-  });
-
-  if (!confirm.isConfirmed) return;
+  let hoanTraTon = false;
+  if (issuedNum > 0) {
+    const choice = await Swal.fire({
+      title: 'Xóa vật tư tạo nhầm?',
+      html: `<p class="text-sm text-slate-600">${warningNotes}</p>`,
+      icon: 'warning',
+      showDenyButton: true,
+      showCancelButton: true,
+      confirmButtonColor: '#059669',
+      denyButtonColor: '#dc2626',
+      cancelButtonColor: '#64748b',
+      confirmButtonText: `Hoàn trả tồn (+${issuedNum})`,
+      denyButtonText: 'Không hoàn trả',
+      cancelButtonText: 'Hủy'
+    });
+    if (choice.isConfirmed) {
+      hoanTraTon = true;
+    } else if (choice.isDenied) {
+      hoanTraTon = false;
+    } else {
+      return;
+    }
+  } else {
+    const confirm = await Swal.fire({
+      title: 'Xóa vật tư tạo nhầm?',
+      html: `<p class="text-sm text-slate-600">${warningNotes}</p>`,
+      icon: 'warning',
+      showCancelButton: true,
+      confirmButtonColor: '#dc2626',
+      cancelButtonColor: '#64748b',
+      confirmButtonText: 'Xóa vật tư này',
+      cancelButtonText: 'Hủy'
+    });
+    if (!confirm.isConfirmed) return;
+  }
 
   Swal.fire({
     title: `Đang xóa ${maSP} khỏi ${maWO}...`,
@@ -1769,12 +1793,15 @@ async function deleteWOItem(maWO, maSP, currentIss, totalItemsInWO) {
   });
 
   try {
+    const nguoi = state.currentUser ? (state.currentUser.HoTen || state.currentUser.TenDangNhap) : role;
     if (isCloudConfigured()) {
       const data = await callCloudAPI({
         action: 'xoa_item_work_order',
         userRole: role,
         MaWO: maWO,
-        MaSP: maSP
+        MaSP: maSP,
+        hoanTraTon: hoanTraTon,
+        NguoiThucHien: nguoi
       });
       if (!data.success) {
         Swal.fire('Lỗi', data.message || 'Không thể xóa vật tư khỏi WO', 'error');
@@ -1786,6 +1813,25 @@ async function deleteWOItem(maWO, maSP, currentIss, totalItemsInWO) {
       const woIdx = state.workOrders.findIndex(w => w.MaWO.toUpperCase() === String(maWO).toUpperCase());
       if (woIdx !== -1) {
         const wo = state.workOrders[woIdx];
+        const targetItem = (wo.items || []).find(i => i.MaSP.toUpperCase() === String(maSP).toUpperCase());
+        if (hoanTraTon && targetItem && Number(targetItem.SoLuongDaPhat) > 0) {
+          const sp = state.sanPham.find(s => s.MaSP.toUpperCase() === String(maSP).toUpperCase());
+          if (sp) {
+            sp.SoLuongTon = (Number(sp.SoLuongTon) || 0) + Number(targetItem.SoLuongDaPhat);
+            state.lichSu.unshift({
+              MaGiaoDich: 'HT-' + Math.floor(Math.random() * 100000),
+              NgayGio: new Date().toLocaleString('vi-VN'),
+              LoaiGiaoDich: 'Nhập kho',
+              MaSP: sp.MaSP,
+              TenSP: sp.TenSP,
+              SoLuong: Number(targetItem.SoLuongDaPhat),
+              MaWO: maWO,
+              NguoiThucHien: nguoi,
+              HinhAnh: '',
+              GhiChu: `Hoàn trả tồn do xóa vật tư khỏi WO ${maWO}`
+            });
+          }
+        }
         wo.items = (wo.items || []).filter(i => i.MaSP.toUpperCase() !== String(maSP).toUpperCase());
         if (wo.items.length === 0) {
           state.workOrders.splice(woIdx, 1);
@@ -1797,7 +1843,7 @@ async function deleteWOItem(maWO, maSP, currentIss, totalItemsInWO) {
         }
         renderAllViews();
       }
-      Swal.fire('Đã xóa!', `Đã xóa vật tư [${maSP}] khỏi lệnh ${maWO}.`, 'success');
+      Swal.fire('Đã xóa!', `Đã xóa vật tư [${maSP}] khỏi lệnh ${maWO}${hoanTraTon && issuedNum > 0 ? ` và hoàn trả +${issuedNum} vào tồn kho.` : '.'}`, 'success');
     }
   } catch (err) {
     Swal.fire('Lỗi', err.message, 'error');
@@ -1811,18 +1857,44 @@ async function deleteWorkOrder(maWO) {
     return;
   }
 
-  const confirm = await Swal.fire({
-    title: `Xóa Work Order [${maWO}]?`,
-    text: 'Toàn bộ vật tư và tiến độ thuộc lệnh WO này sẽ bị xóa vĩnh viễn khỏi Google Sheet!',
-    icon: 'warning',
-    showCancelButton: true,
-    confirmButtonColor: '#dc2626',
-    cancelButtonColor: '#64748b',
-    confirmButtonText: 'Xóa vĩnh viễn',
-    cancelButtonText: 'Hủy'
-  });
+  const wo = state.workOrders.find(w => w.MaWO.toUpperCase() === String(maWO).toUpperCase());
+  const totalIssued = wo ? (Number(wo.SoLuongDaPhat) || 0) : 0;
 
-  if (!confirm.isConfirmed) return;
+  let hoanTraTon = false;
+  if (totalIssued > 0) {
+    const choice = await Swal.fire({
+      title: `Xóa Work Order [${maWO}]?`,
+      html: `<p class="text-sm text-slate-600">Lệnh WO này đã phát tổng cộng <b class="text-rose-600">${totalIssued}</b> đơn vị vật tư.<br>Bạn muốn xử lý số lượng đã phát như thế nào?</p>`,
+      icon: 'warning',
+      showDenyButton: true,
+      showCancelButton: true,
+      confirmButtonColor: '#059669',
+      denyButtonColor: '#dc2626',
+      cancelButtonColor: '#64748b',
+      confirmButtonText: `Hoàn trả tồn (+${totalIssued})`,
+      denyButtonText: 'Không hoàn trả',
+      cancelButtonText: 'Hủy'
+    });
+    if (choice.isConfirmed) {
+      hoanTraTon = true;
+    } else if (choice.isDenied) {
+      hoanTraTon = false;
+    } else {
+      return;
+    }
+  } else {
+    const confirm = await Swal.fire({
+      title: `Xóa Work Order [${maWO}]?`,
+      text: 'Lệnh WO này chưa phát vật tư nào và sẽ bị xóa vĩnh viễn khỏi hệ thống!',
+      icon: 'warning',
+      showCancelButton: true,
+      confirmButtonColor: '#dc2626',
+      cancelButtonColor: '#64748b',
+      confirmButtonText: 'Xóa vĩnh viễn',
+      cancelButtonText: 'Hủy'
+    });
+    if (!confirm.isConfirmed) return;
+  }
 
   Swal.fire({
     title: `Đang xóa ${maWO}...`,
@@ -1831,23 +1903,49 @@ async function deleteWorkOrder(maWO) {
   });
 
   try {
+    const nguoi = state.currentUser ? (state.currentUser.HoTen || state.currentUser.TenDangNhap) : role;
     if (isCloudConfigured()) {
       const data = await callCloudAPI({
         action: 'xoa_work_order',
         userRole: role,
-        MaWO: maWO
+        MaWO: maWO,
+        hoanTraTon: hoanTraTon,
+        NguoiThucHien: nguoi
       });
       if (!data.success) {
         Swal.fire('Lỗi', data.message || 'Không thể xóa Work Order', 'error');
         return;
       }
       await loadDataFromSheets({ silent: isSupabaseConfigured() });
+      Swal.fire('Đã xóa!', data.message || `Work Order [${maWO}] đã được xóa khỏi hệ thống.`, 'success');
     } else {
+      if (hoanTraTon && wo && Array.isArray(wo.items)) {
+        wo.items.forEach(it => {
+          const daPhat = Number(it.SoLuongDaPhat) || 0;
+          if (daPhat > 0) {
+            const sp = state.sanPham.find(s => s.MaSP.toUpperCase() === String(it.MaSP).toUpperCase());
+            if (sp) {
+              sp.SoLuongTon = (Number(sp.SoLuongTon) || 0) + daPhat;
+              state.lichSu.unshift({
+                MaGiaoDich: 'HT-' + Math.floor(Math.random() * 100000),
+                NgayGio: new Date().toLocaleString('vi-VN'),
+                LoaiGiaoDich: 'Nhập kho',
+                MaSP: sp.MaSP,
+                TenSP: sp.TenSP,
+                SoLuong: daPhat,
+                MaWO: maWO,
+                NguoiThucHien: nguoi,
+                HinhAnh: '',
+                GhiChu: `Hoàn trả tồn do xóa WO ${maWO}`
+              });
+            }
+          }
+        });
+      }
       state.workOrders = state.workOrders.filter(w => w.MaWO.toUpperCase() !== String(maWO).toUpperCase());
       renderAllViews();
+      Swal.fire('Đã xóa!', `Work Order [${maWO}] đã được xóa${hoanTraTon && totalIssued > 0 ? ` và hoàn trả tổng +${totalIssued} vào tồn kho.` : '.'}`, 'success');
     }
-
-    Swal.fire('Đã xóa!', `Work Order [${maWO}] đã được xóa khỏi hệ thống.`, 'success');
   } catch (err) {
     Swal.fire('Lỗi', err.message, 'error');
   }

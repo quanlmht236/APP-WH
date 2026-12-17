@@ -156,6 +156,9 @@ DECLARE
   v_existing_ghi_chu TEXT;
   v_deleted_count INTEGER;
   v_remaining_count INTEGER;
+  v_hoan_tra_ton BOOLEAN;
+  v_tong_hoan_tra INTEGER;
+  v_msg_hoan_tra TEXT;
 
   v_item jsonb;
   v_wo_entry jsonb;
@@ -694,6 +697,42 @@ BEGIN
 
     v_ma_wo := UPPER(BTRIM(COALESCE(payload->>'MaWO', '')));
     v_ma_sp := UPPER(BTRIM(COALESCE(payload->>'MaSP', '')));
+    v_hoan_tra_ton := COALESCE((payload->>'hoanTraTon')::boolean, false);
+    v_nguoi := COALESCE(NULLIF(BTRIM(payload->>'NguoiThucHien'), ''), v_user_role);
+    v_tong_hoan_tra := 0;
+
+    IF v_hoan_tra_ton THEN
+      FOR v_wo IN
+        SELECT * FROM public.work_order
+        WHERE UPPER(ma_wo) = v_ma_wo AND UPPER(ma_sp) = v_ma_sp
+        FOR UPDATE
+      LOOP
+        IF COALESCE(v_wo.so_luong_da_phat, 0) > 0 THEN
+          SELECT * INTO v_sp FROM public.san_pham WHERE UPPER(ma_sp) = UPPER(v_wo.ma_sp) FOR UPDATE;
+          IF FOUND THEN
+            UPDATE public.san_pham
+            SET so_luong_ton = so_luong_ton + v_wo.so_luong_da_phat
+            WHERE ma_sp = v_sp.ma_sp;
+
+            v_ma_gd := 'HT-' || v_ma_gd_ts || '-' || UPPER(SUBSTR(MD5(RANDOM()::TEXT), 1, 3));
+            INSERT INTO public.lich_su (ma_giao_dich, ngay_gio, loai_giao_dich, ma_sp, ten_sp, so_luong, ma_wo, nguoi_thuc_hien, hinh_anh, ghi_chu)
+            VALUES (
+              v_ma_gd,
+              v_now_vn,
+              'Nhập kho',
+              v_sp.ma_sp,
+              v_sp.ten_sp,
+              v_wo.so_luong_da_phat,
+              v_ma_wo,
+              v_nguoi,
+              '',
+              'Hoàn trả tồn do xóa vật tư khỏi WO ' || v_ma_wo
+            );
+            v_tong_hoan_tra := v_tong_hoan_tra + v_wo.so_luong_da_phat;
+          END IF;
+        END IF;
+      END LOOP;
+    END IF;
 
     DELETE FROM public.work_order WHERE UPPER(ma_wo) = v_ma_wo AND UPPER(ma_sp) = v_ma_sp;
     GET DIAGNOSTICS v_deleted_count = ROW_COUNT;
@@ -703,12 +742,18 @@ BEGIN
     END IF;
 
     SELECT COUNT(*) INTO v_remaining_count FROM public.work_order WHERE UPPER(ma_wo) = v_ma_wo;
+    v_msg_hoan_tra := CASE
+      WHEN v_hoan_tra_ton AND v_tong_hoan_tra > 0 THEN ' Đã hoàn trả +' || v_tong_hoan_tra || ' vào tồn kho.'
+      WHEN v_hoan_tra_ton THEN ' (Chưa phát số lượng nào để hoàn trả).'
+      ELSE ' (Không hoàn trả tồn kho).'
+    END;
+
     RETURN jsonb_build_object(
       'success', true,
-      'message', CASE
+      'message', (CASE
         WHEN v_remaining_count > 0 THEN 'Đã xóa vật tư [' || v_ma_sp || '] khỏi lệnh ' || v_ma_wo || '!'
         ELSE 'Đã xóa vật tư cuối cùng [' || v_ma_sp || '] — lệnh ' || v_ma_wo || ' cũng đã được gỡ bỏ!'
-      END
+      END) || v_msg_hoan_tra
     );
   END IF;
 
@@ -718,6 +763,43 @@ BEGIN
     END IF;
 
     v_ma_wo := UPPER(BTRIM(COALESCE(payload->>'MaWO', '')));
+    v_hoan_tra_ton := COALESCE((payload->>'hoanTraTon')::boolean, false);
+    v_nguoi := COALESCE(NULLIF(BTRIM(payload->>'NguoiThucHien'), ''), v_user_role);
+    v_tong_hoan_tra := 0;
+
+    IF v_hoan_tra_ton THEN
+      FOR v_wo IN
+        SELECT * FROM public.work_order
+        WHERE UPPER(ma_wo) = v_ma_wo
+        FOR UPDATE
+      LOOP
+        IF COALESCE(v_wo.so_luong_da_phat, 0) > 0 THEN
+          SELECT * INTO v_sp FROM public.san_pham WHERE UPPER(ma_sp) = UPPER(v_wo.ma_sp) FOR UPDATE;
+          IF FOUND THEN
+            UPDATE public.san_pham
+            SET so_luong_ton = so_luong_ton + v_wo.so_luong_da_phat
+            WHERE ma_sp = v_sp.ma_sp;
+
+            v_ma_gd := 'HT-' || v_ma_gd_ts || '-' || UPPER(SUBSTR(MD5(RANDOM()::TEXT), 1, 3));
+            INSERT INTO public.lich_su (ma_giao_dich, ngay_gio, loai_giao_dich, ma_sp, ten_sp, so_luong, ma_wo, nguoi_thuc_hien, hinh_anh, ghi_chu)
+            VALUES (
+              v_ma_gd,
+              v_now_vn,
+              'Nhập kho',
+              v_sp.ma_sp,
+              v_sp.ten_sp,
+              v_wo.so_luong_da_phat,
+              v_ma_wo,
+              v_nguoi,
+              '',
+              'Hoàn trả tồn do xóa WO ' || v_ma_wo
+            );
+            v_tong_hoan_tra := v_tong_hoan_tra + v_wo.so_luong_da_phat;
+          END IF;
+        END IF;
+      END LOOP;
+    END IF;
+
     DELETE FROM public.work_order WHERE UPPER(ma_wo) = v_ma_wo;
     GET DIAGNOSTICS v_deleted_count = ROW_COUNT;
 
@@ -725,7 +807,13 @@ BEGIN
       RETURN jsonb_build_object('success', false, 'message', 'Không tìm thấy Work Order có mã: ' || v_ma_wo);
     END IF;
 
-    RETURN jsonb_build_object('success', true, 'message', 'Đã xóa vĩnh viễn Work Order [' || v_ma_wo || ']!');
+    v_msg_hoan_tra := CASE
+      WHEN v_hoan_tra_ton AND v_tong_hoan_tra > 0 THEN ' Đã hoàn trả tổng +' || v_tong_hoan_tra || ' vào tồn kho.'
+      WHEN v_hoan_tra_ton THEN ' (Chưa phát vật tư nào để hoàn trả).'
+      ELSE ' (Không hoàn trả tồn kho).'
+    END;
+
+    RETURN jsonb_build_object('success', true, 'message', 'Đã xóa vĩnh viễn Work Order [' || v_ma_wo || ']!' || v_msg_hoan_tra);
   END IF;
 
   -- ==========================================================================

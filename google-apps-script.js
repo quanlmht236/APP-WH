@@ -717,14 +717,37 @@ function doPost(e) {
       }
 
       var maWO = String(data.MaWO || "").trim().toUpperCase();
+      var hoanTraTon = Boolean(data.hoanTraTon);
+      var nguoi = String(data.NguoiThucHien || userRole);
       if (!maWO) {
         return responseJSON({ success: false, message: "Mã Work Order không hợp lệ!" });
       }
 
       var woValues = sheetWO.getDataRange().getValues();
+      var spValues = hoanTraTon ? sheetSP.getDataRange().getValues() : null;
       var deletedCount = 0;
+      var tongHoanTra = 0;
+
       for (var w = woValues.length - 1; w >= 1; w--) {
         if (String(woValues[w][0]).trim().toUpperCase() === maWO) {
+          var rowMaSP = String(woValues[w][1]).trim();
+          var rowDaPhat = Number(woValues[w][4]) || 0;
+
+          if (hoanTraTon && rowDaPhat > 0 && spValues) {
+            for (var s = 1; s < spValues.length; s++) {
+              if (String(spValues[s][0]).trim().toUpperCase() === rowMaSP.toUpperCase()) {
+                var tonCu = Number(spValues[s][4]) || 0;
+                var tonMoi = tonCu + rowDaPhat;
+                spValues[s][4] = tonMoi;
+                sheetSP.getRange(s + 1, 5).setValue(tonMoi);
+                var maGD = "HT-" + Utilities.formatDate(new Date(), Session.getScriptTimeZone(), "yyyyMMdd-HHmmss") + "-" + Math.floor(Math.random() * 900 + 100);
+                sheetLS.appendRow([maGD, new Date(), "Nhập kho", spValues[s][0], spValues[s][1], rowDaPhat, maWO, nguoi, "", "Hoàn trả tồn do xóa WO " + maWO]);
+                tongHoanTra += rowDaPhat;
+                break;
+              }
+            }
+          }
+
           sheetWO.deleteRow(w + 1);
           deletedCount++;
         }
@@ -735,7 +758,10 @@ function doPost(e) {
       }
 
       SpreadsheetApp.flush();
-      return responseJSON({ success: true, message: "Đã xóa vĩnh viễn Work Order [" + maWO + "] (" + deletedCount + " dòng vật tư)!" });
+      var noteHT = hoanTraTon
+        ? (tongHoanTra > 0 ? " Đã hoàn trả tổng +" + tongHoanTra + " vào tồn kho." : " (Chưa phát vật tư nào để hoàn trả).")
+        : " (Không hoàn trả tồn kho).";
+      return responseJSON({ success: true, message: "Đã xóa vĩnh viễn Work Order [" + maWO + "] (" + deletedCount + " dòng vật tư)!" + noteHT });
     }
 
     // 7E. ACTION: XÓA 1 VẬT TƯ BỊ TẠO NHẦM KHỎI WORK ORDER (DÀNH CHO THỦ KHO & ADMIN)
@@ -747,17 +773,36 @@ function doPost(e) {
 
       var maWO = String(data.MaWO || "").trim().toUpperCase();
       var maSP = String(data.MaSP || "").trim().toUpperCase();
+      var hoanTraTon = Boolean(data.hoanTraTon);
+      var nguoi = String(data.NguoiThucHien || userRole);
       if (!maWO || !maSP) {
         return responseJSON({ success: false, message: "Mã Work Order hoặc Mã vật tư không hợp lệ!" });
       }
 
       var woValues = sheetWO.getDataRange().getValues();
+      var spValues = hoanTraTon ? sheetSP.getDataRange().getValues() : null;
       var deletedItemCount = 0;
       var remainingItemsInWO = 0;
+      var tongHoanTra = 0;
 
       for (var w = woValues.length - 1; w >= 1; w--) {
         if (String(woValues[w][0]).trim().toUpperCase() === maWO) {
           if (String(woValues[w][1]).trim().toUpperCase() === maSP) {
+            var rowDaPhat = Number(woValues[w][4]) || 0;
+            if (hoanTraTon && rowDaPhat > 0 && spValues) {
+              for (var s = 1; s < spValues.length; s++) {
+                if (String(spValues[s][0]).trim().toUpperCase() === maSP) {
+                  var tonCu = Number(spValues[s][4]) || 0;
+                  var tonMoi = tonCu + rowDaPhat;
+                  spValues[s][4] = tonMoi;
+                  sheetSP.getRange(s + 1, 5).setValue(tonMoi);
+                  var maGD = "HT-" + Utilities.formatDate(new Date(), Session.getScriptTimeZone(), "yyyyMMdd-HHmmss") + "-" + Math.floor(Math.random() * 900 + 100);
+                  sheetLS.appendRow([maGD, new Date(), "Nhập kho", spValues[s][0], spValues[s][1], rowDaPhat, maWO, nguoi, "", "Hoàn trả tồn do xóa vật tư khỏi WO " + maWO]);
+                  tongHoanTra += rowDaPhat;
+                  break;
+                }
+              }
+            }
             sheetWO.deleteRow(w + 1);
             deletedItemCount++;
           } else {
@@ -771,9 +816,12 @@ function doPost(e) {
       }
 
       SpreadsheetApp.flush();
-      var msg = remainingItemsInWO > 0
+      var noteHTItem = hoanTraTon
+        ? (tongHoanTra > 0 ? " Đã hoàn trả +" + tongHoanTra + " vào tồn kho." : " (Chưa phát số lượng nào để hoàn trả).")
+        : " (Không hoàn trả tồn kho).";
+      var msg = (remainingItemsInWO > 0
         ? "Đã xóa vật tư [" + maSP + "] khỏi lệnh " + maWO + "!"
-        : "Đã xóa vật tư cuối cùng [" + maSP + "] — lệnh " + maWO + " cũng đã được gỡ bỏ!";
+        : "Đã xóa vật tư cuối cùng [" + maSP + "] — lệnh " + maWO + " cũng đã được gỡ bỏ!") + noteHTItem;
       return responseJSON({ success: true, message: msg });
     }
 
