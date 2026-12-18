@@ -1312,6 +1312,171 @@ function renderWorkOrders() {
   if (typeof lucide !== 'undefined') lucide.createIcons();
 }
 
+function exportWOPendingToExcel() {
+  const role = state.currentUser ? (state.currentUser.VaiTro || '').toUpperCase() : '';
+  if (role !== 'ADMIN') {
+    Swal.fire('Hạn chế quyền', '⛔ Chỉ tài khoản Quản trị viên (ADMIN) mới có quyền xuất file Excel!', 'error');
+    return;
+  }
+
+  const detailRows = [];
+  const summaryRows = [];
+  let sttDetail = 1;
+  let sttSummary = 1;
+  let grandReq = 0;
+  let grandIss = 0;
+  let grandRem = 0;
+
+  const spMap = new Map();
+  (state.sanPham || []).forEach(sp => {
+    if (sp && sp.MaSP) spMap.set(String(sp.MaSP).toUpperCase(), sp);
+  });
+
+  // Ưu tiên sắp xếp WO chưa phát / chưa đủ theo thứ tự hiển thị, gom các vật tư chưa nhận (còn thiếu > 0)
+  (state.workOrders || []).forEach(wo => {
+    const items = Array.isArray(wo.items) ? wo.items : [];
+    const pendingItems = items.filter(it => (Number(it.SoLuongYeuCau) || 0) - (Number(it.SoLuongDaPhat) || 0) > 0);
+    if (pendingItems.length === 0) return;
+
+    const statusKey = getWOStatusKey(wo);
+    const statusLabel = statusKey === 'CHUA_PHAT' ? 'Chưa phát' : 'Chưa đủ';
+    const ngayTao = wo.NgayTao ? String(wo.NgayTao).split(' ')[0] : '';
+    const ghiChu = wo.GhiChu || '';
+
+    let woReq = 0;
+    let woIss = 0;
+    let woRem = 0;
+
+    pendingItems.forEach(it => {
+      const req = Number(it.SoLuongYeuCau) || 0;
+      const iss = Number(it.SoLuongDaPhat) || 0;
+      const rem = Math.max(0, req - iss);
+      const sp = spMap.get(String(it.MaSP || '').toUpperCase());
+
+      woReq += req;
+      woIss += iss;
+      woRem += rem;
+
+      detailRows.push({
+        'STT': sttDetail++,
+        'Mã WO': wo.MaWO,
+        'Trạng thái WO': statusLabel,
+        'Loại vật tư': sp ? (sp.DanhMuc || '') : '',
+        'Mã vật tư': it.MaSP,
+        'Tên vật tư': it.TenSP || (sp ? sp.TenSP : '') || it.MaSP,
+        'ĐVT': sp ? (sp.DonViTinh || '') : '',
+        'Định mức': req,
+        'Đã phát': iss,
+        'Chưa nhận (Còn thiếu)': rem,
+        'Ngày tạo': ngayTao,
+        'Ghi chú': ghiChu
+      });
+    });
+
+    grandReq += woReq;
+    grandIss += woIss;
+    grandRem += woRem;
+
+    summaryRows.push({
+      'STT': sttSummary++,
+      'Mã WO': wo.MaWO,
+      'Trạng thái WO': statusLabel,
+      'Số mã VT chưa nhận': pendingItems.length,
+      'Tổng định mức': woReq,
+      'Tổng đã phát': woIss,
+      'Tổng chưa nhận': woRem,
+      'Ngày tạo': ngayTao,
+      'Ghi chú': ghiChu
+    });
+  });
+
+  if (detailRows.length === 0) {
+    Swal.fire('Đã nhận đủ hết!', 'Hiện tại không có WO nào còn vật tư chưa nhận.', 'info');
+    return;
+  }
+
+  detailRows.push({
+    'STT': '',
+    'Mã WO': 'TỔNG CỘNG',
+    'Trạng thái WO': `${summaryRows.length} WO`,
+    'Loại vật tư': '',
+    'Mã vật tư': `${detailRows.length} dòng VT`,
+    'Tên vật tư': '',
+    'ĐVT': '',
+    'Định mức': grandReq,
+    'Đã phát': grandIss,
+    'Chưa nhận (Còn thiếu)': grandRem,
+    'Ngày tạo': '',
+    'Ghi chú': ''
+  });
+
+  summaryRows.push({
+    'STT': '',
+    'Mã WO': 'TỔNG CỘNG',
+    'Trạng thái WO': `${summaryRows.length} WO`,
+    'Số mã VT chưa nhận': detailRows.length - 1,
+    'Tổng định mức': grandReq,
+    'Tổng đã phát': grandIss,
+    'Tổng chưa nhận': grandRem,
+    'Ngày tạo': '',
+    'Ghi chú': ''
+  });
+
+  const now = new Date();
+  const pad = n => String(n).padStart(2, '0');
+  const stamp = `${now.getFullYear()}${pad(now.getMonth() + 1)}${pad(now.getDate())}_${pad(now.getHours())}${pad(now.getMinutes())}`;
+
+  if (typeof XLSX === 'undefined') {
+    Swal.fire('Chưa tải được thư viện Excel', 'Vui lòng kiểm tra kết nối mạng và tải lại trang để xuất file .xlsx!', 'error');
+    return;
+  }
+
+  const wb = XLSX.utils.book_new();
+
+  const wsDetail = XLSX.utils.json_to_sheet(detailRows);
+  wsDetail['!cols'] = [
+    { wch: 6 },  // STT
+    { wch: 16 }, // Mã WO
+    { wch: 14 }, // Trạng thái WO
+    { wch: 16 }, // Loại vật tư
+    { wch: 18 }, // Mã vật tư
+    { wch: 36 }, // Tên vật tư
+    { wch: 8 },  // ĐVT
+    { wch: 11 }, // Định mức
+    { wch: 10 }, // Đã phát
+    { wch: 22 }, // Chưa nhận (Còn thiếu)
+    { wch: 13 }, // Ngày tạo
+    { wch: 28 }  // Ghi chú
+  ];
+  XLSX.utils.book_append_sheet(wb, wsDetail, 'ChiTiet_ChuaNhan');
+
+  const wsSummary = XLSX.utils.json_to_sheet(summaryRows);
+  wsSummary['!cols'] = [
+    { wch: 6 },  // STT
+    { wch: 16 }, // Mã WO
+    { wch: 14 }, // Trạng thái WO
+    { wch: 20 }, // Số mã VT chưa nhận
+    { wch: 15 }, // Tổng định mức
+    { wch: 14 }, // Tổng đã phát
+    { wch: 16 }, // Tổng chưa nhận
+    { wch: 13 }, // Ngày tạo
+    { wch: 28 }  // Ghi chú
+  ];
+  XLSX.utils.book_append_sheet(wb, wsSummary, 'TongHop_TheoWO');
+
+  const fileName = `WO_VatTu_ChuaNhan_${stamp}.xlsx`;
+  XLSX.writeFile(wb, fileName);
+
+  Swal.fire({
+    toast: true,
+    position: 'top-end',
+    icon: 'success',
+    title: `Đã xuất ${summaryRows.length - 1} WO (${detailRows.length - 1} dòng VT chưa nhận)`,
+    timer: 2500,
+    showConfirmButton: false
+  });
+}
+
 function dispatchToWO(maWO) {
   switchTab('transaction');
   selectTransactionType('XUAT');
