@@ -1360,20 +1360,18 @@ function writeWOPendingWorkbook(products, workOrders) {
   let grandReq = 0;
   let grandIss = 0;
   let grandRem = 0;
+  let grandPending = 0;
 
   const spMap = new Map();
   products.forEach(sp => {
     if (sp && sp.MaSP) spMap.set(String(sp.MaSP).toUpperCase(), sp);
   });
 
-  // Ưu tiên sắp xếp WO chưa phát / chưa đủ theo thứ tự hiển thị, gom các vật tư chưa nhận (còn thiếu > 0)
   workOrders.forEach(wo => {
     const items = Array.isArray(wo.items) ? wo.items : [];
-    const pendingItems = items.filter(it => (Number(it.SoLuongYeuCau) || 0) - (Number(it.SoLuongDaPhat) || 0) > 0);
-    if (pendingItems.length === 0) return;
 
     const statusKey = getWOStatusKey(wo);
-    const statusLabel = statusKey === 'CHUA_PHAT' ? 'Chưa phát' : 'Chưa đủ';
+    const statusLabel = statusKey === 'DA_DU' ? 'Đã đủ' : (statusKey === 'CHUA_PHAT' ? 'Chưa phát' : 'Chưa đủ');
     const ngayTao = wo.NgayTao ? String(wo.NgayTao).split(' ')[0] : '';
     const ghiChu = wo.GhiChu || '';
 
@@ -1381,7 +1379,8 @@ function writeWOPendingWorkbook(products, workOrders) {
     let woIss = 0;
     let woRem = 0;
 
-    pendingItems.forEach(it => {
+    let pendingCount = 0;
+    items.forEach(it => {
       const req = Number(it.SoLuongYeuCau) || 0;
       const iss = Number(it.SoLuongDaPhat) || 0;
       const rem = Math.max(0, req - iss);
@@ -1390,6 +1389,7 @@ function writeWOPendingWorkbook(products, workOrders) {
       woReq += req;
       woIss += iss;
       woRem += rem;
+      if (rem > 0) pendingCount++;
 
       detailRows.push({
         'STT': sttDetail++,
@@ -1410,12 +1410,13 @@ function writeWOPendingWorkbook(products, workOrders) {
     grandReq += woReq;
     grandIss += woIss;
     grandRem += woRem;
+    grandPending += pendingCount;
 
     summaryRows.push({
       'STT': sttSummary++,
       'Mã WO': wo.MaWO,
       'Trạng thái WO': statusLabel,
-      'Số mã VT chưa nhận': pendingItems.length,
+      'Số mã VT chưa nhận': pendingCount,
       'Tổng định mức': woReq,
       'Tổng đã phát': woIss,
       'Tổng chưa nhận': woRem,
@@ -1424,8 +1425,8 @@ function writeWOPendingWorkbook(products, workOrders) {
     });
   });
 
-  if (detailRows.length === 0) {
-    Swal.fire('Đã nhận đủ hết!', 'Hiện tại không có WO nào còn vật tư chưa nhận.', 'info');
+  if (summaryRows.length === 0) {
+    Swal.fire('Không có WO', 'Hiện tại không có WO nào để xuất báo cáo.', 'info');
     return;
   }
 
@@ -1448,7 +1449,7 @@ function writeWOPendingWorkbook(products, workOrders) {
     'STT': '',
     'Mã WO': 'TỔNG CỘNG',
     'Trạng thái WO': `${summaryRows.length} WO`,
-    'Số mã VT chưa nhận': detailRows.length - 1,
+    'Số mã VT chưa nhận': grandPending,
     'Tổng định mức': grandReq,
     'Tổng đã phát': grandIss,
     'Tổng chưa nhận': grandRem,
@@ -1477,7 +1478,7 @@ function writeWOPendingWorkbook(products, workOrders) {
     { wch: 13 }, // Ngày tạo
     { wch: 28 }  // Ghi chú
   ];
-  XLSX.utils.book_append_sheet(wb, wsDetail, 'ChiTiet_ChuaNhan');
+  XLSX.utils.book_append_sheet(wb, wsDetail, 'ChiTiet_VatTu');
 
   const wsSummary = XLSX.utils.json_to_sheet(summaryRows);
   wsSummary['!cols'] = [
@@ -1493,14 +1494,14 @@ function writeWOPendingWorkbook(products, workOrders) {
   ];
   XLSX.utils.book_append_sheet(wb, wsSummary, 'TongHop_TheoWO');
 
-  const fileName = `WO_VatTu_ChuaNhan_${stamp}.xlsx`;
+  const fileName = `WO_VatTu_${stamp}.xlsx`;
   XLSX.writeFile(wb, fileName);
 
   Swal.fire({
     toast: true,
     position: 'top-end',
     icon: 'success',
-    title: `Đã xuất ${summaryRows.length - 1} WO (${detailRows.length - 1} dòng VT chưa nhận)`,
+    title: `Đã xuất ${summaryRows.length - 1} WO (${detailRows.length - 1} dòng vật tư)`,
     timer: 2500,
     showConfirmButton: false
   });
