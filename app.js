@@ -357,7 +357,8 @@ async function callCloudAPI(payload, timeoutMs = 12000) {
   if (state.gasUrl) {
     if (payload.action === 'get_all') {
       const roleParam = payload.role || payload.userRole || 'NHAN_VIEN';
-      const res = await fetchWithTimeout(`${state.gasUrl}?action=get_all&role=${encodeURIComponent(roleParam)}`, {}, timeoutMs);
+      const res = await fetchWithTimeout(`${state.gasUrl}?action=get_all&role=${encodeURIComponent(roleParam)}`, { cache: 'no-store' }, timeoutMs);
+      if (!res.ok) throw new Error(`Google Sheets HTTP ${res.status}`);
       return await res.json();
     }
     const res = await fetchWithTimeout(state.gasUrl, {
@@ -1312,13 +1313,46 @@ function renderWorkOrders() {
   if (typeof lucide !== 'undefined') lucide.createIcons();
 }
 
-function exportWOPendingToExcel() {
-  const role = state.currentUser ? (state.currentUser.VaiTro || '').toUpperCase() : '';
+let woExportInProgress = false;
+
+async function exportWOPendingToExcel(button) {
+  const user = state.currentUser;
+  const role = user ? (user.VaiTro || '').toUpperCase() : '';
   if (role !== 'ADMIN') {
     Swal.fire('Hạn chế quyền', '⛔ Chỉ tài khoản Quản trị viên (ADMIN) mới có quyền xuất file Excel!', 'error');
     return;
   }
 
+  if (woExportInProgress) return;
+  if (typeof XLSX === 'undefined') {
+    Swal.fire('Chưa tải được thư viện Excel', 'Vui lòng kiểm tra kết nối mạng và tải lại trang để xuất file .xlsx!', 'error');
+    return;
+  }
+  if (!isCloudConfigured()) {
+    Swal.fire('Chưa kết nối dữ liệu', 'Vui lòng cấu hình Cloud Database trước khi xuất báo cáo WO.', 'info');
+    return;
+  }
+
+  woExportInProgress = true;
+  if (button) button.disabled = true;
+  try {
+    const data = await callCloudAPI({ action: 'get_all', role: user.VaiTro }, 15000);
+    if (state.currentUser !== user || (user.VaiTro || '').toUpperCase() !== 'ADMIN') return;
+    if (data?.success !== true || !Array.isArray(data.sanPham) || !Array.isArray(data.workOrders)) {
+      throw new Error('Invalid WO export response');
+    }
+    writeWOPendingWorkbook(data.sanPham, normalizeWorkOrders(data.workOrders));
+  } catch (error) {
+    if (state.currentUser === user) {
+      Swal.fire('Không thể xuất Excel', 'Không thể tạo báo cáo từ dữ liệu mới nhất. Vui lòng kiểm tra kết nối và thử lại. Không xuất dữ liệu cũ.', 'error');
+    }
+  } finally {
+    woExportInProgress = false;
+    if (button) button.disabled = false;
+  }
+}
+
+function writeWOPendingWorkbook(products, workOrders) {
   const detailRows = [];
   const summaryRows = [];
   let sttDetail = 1;
@@ -1328,12 +1362,12 @@ function exportWOPendingToExcel() {
   let grandRem = 0;
 
   const spMap = new Map();
-  (state.sanPham || []).forEach(sp => {
+  products.forEach(sp => {
     if (sp && sp.MaSP) spMap.set(String(sp.MaSP).toUpperCase(), sp);
   });
 
   // Ưu tiên sắp xếp WO chưa phát / chưa đủ theo thứ tự hiển thị, gom các vật tư chưa nhận (còn thiếu > 0)
-  (state.workOrders || []).forEach(wo => {
+  workOrders.forEach(wo => {
     const items = Array.isArray(wo.items) ? wo.items : [];
     const pendingItems = items.filter(it => (Number(it.SoLuongYeuCau) || 0) - (Number(it.SoLuongDaPhat) || 0) > 0);
     if (pendingItems.length === 0) return;
@@ -1425,11 +1459,6 @@ function exportWOPendingToExcel() {
   const now = new Date();
   const pad = n => String(n).padStart(2, '0');
   const stamp = `${now.getFullYear()}${pad(now.getMonth() + 1)}${pad(now.getDate())}_${pad(now.getHours())}${pad(now.getMinutes())}`;
-
-  if (typeof XLSX === 'undefined') {
-    Swal.fire('Chưa tải được thư viện Excel', 'Vui lòng kiểm tra kết nối mạng và tải lại trang để xuất file .xlsx!', 'error');
-    return;
-  }
 
   const wb = XLSX.utils.book_new();
 
