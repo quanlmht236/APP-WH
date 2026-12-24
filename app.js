@@ -3169,13 +3169,34 @@ function onScanSuccess(code) {
 }
 
 // 9. CLOUDINARY UPLOAD
+function buildUniqueUploadFileName(file) {
+  const now = new Date();
+  const pad = (n, len = 2) => String(n).padStart(len, '0');
+  const stamp = `${now.getFullYear()}${pad(now.getMonth() + 1)}${pad(now.getDate())}_${pad(now.getHours())}${pad(now.getMinutes())}${pad(now.getSeconds())}_${pad(now.getMilliseconds(), 3)}`;
+  const rand = (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function')
+    ? crypto.randomUUID().replace(/-/g, '').slice(0, 8)
+    : Math.random().toString(36).slice(2, 10);
+
+  const rawName = (file && typeof file.name === 'string') ? file.name.trim() : '';
+  const extMatch = rawName.match(/\.([a-zA-Z0-9]{1,5})$/);
+  let ext = extMatch ? extMatch[1].toLowerCase() : '';
+  if (!ext && file && typeof file.type === 'string' && file.type.includes('/')) {
+    const mimeExt = file.type.split('/')[1].split('+')[0].toLowerCase().replace(/[^a-z0-9]/g, '');
+    ext = mimeExt === 'jpeg' ? 'jpg' : mimeExt;
+  }
+  if (!ext) ext = 'jpg';
+
+  return `smartkho_${stamp}_${rand}.${ext}`;
+}
+
 async function uploadImageToCloudinary(file) {
   if (!state.cloudName || !state.uploadPreset) {
     return URL.createObjectURL(file);
   }
 
   const formData = new FormData();
-  formData.append('file', file);
+  const uniqueFileName = buildUniqueUploadFileName(file);
+  formData.append('file', file, uniqueFileName);
   formData.append('upload_preset', state.uploadPreset);
 
   const endpoint = `https://api.cloudinary.com/v1_1/${state.cloudName}/image/upload`;
